@@ -104,26 +104,28 @@ def _find_pin_for_function(function_name):
     return ""
 
 
+def _pin_supports(pin, function_name):
+    try:
+        return function_name in pinmap.get_pin_functions(pin)
+    except Exception:
+        return False
+
+
 def _resolve_uart1_pins():
     tx_pin = UART1_TX_PIN
     rx_pin = UART1_RX_PIN
 
-    device_id = ""
-    try:
-        device_id = sys.device_id()
-    except Exception:
-        pass
-
-    if not tx_pin or not rx_pin:
-        if device_id == "maixcam2":
-            # Verified in MaixCDK components/peripheral/port/maixcam2/
-            # maix_pinmap.cpp.
-            tx_pin = tx_pin or "A30"
-            rx_pin = rx_pin or "A31"
-        else:
-            # Official MaixCAM / MaixCAM-Pro UART1 mapping.
-            tx_pin = tx_pin or "A19"
-            rx_pin = rx_pin or "A18"
+    if not tx_pin and not rx_pin:
+        # Query the actual board instead of relying only on sys.device_id().
+        # MaixCAM2 UART1 is A30/A31; classic MaixCAM is A19/A18.
+        for candidate_tx, candidate_rx in (("A30", "A31"), ("A19", "A18")):
+            if (
+                _pin_supports(candidate_tx, "UART1_TX")
+                and _pin_supports(candidate_rx, "UART1_RX")
+            ):
+                tx_pin = candidate_tx
+                rx_pin = candidate_rx
+                break
 
     if not tx_pin:
         tx_pin = _find_pin_for_function("UART1_TX")
