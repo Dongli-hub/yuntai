@@ -16,7 +16,7 @@ from datetime import datetime
 from maix import app, camera, display, err, image, key, pinmap, sys, time, uart
 
 
-VERSION = "v0.1.0-maixcam2-bringup"
+VERSION = "v0.1.1-maixcam2-bringup"
 STAGE = "stage-1-camera-display-uart"
 
 # The production vision path uses 640x480. Keep this unchanged during bring-up
@@ -291,7 +291,11 @@ def main():
                 time.sleep_ms(5)
                 continue
 
-            read_ms = time.ticks_diff(time.ticks_ms(), loop_ms)
+            # maix.time.ticks_diff(last, now) uses the opposite argument order
+            # from CanMV's ticks_diff(now, last). MaixCAM2 is Linux and
+            # ticks_ms() is a monotonic uint64, so direct subtraction is both
+            # clearer and safe.
+            read_ms = time.ticks_ms() - loop_ms
             frame_count += 1
             fps_frames += 1
 
@@ -299,7 +303,7 @@ def main():
             if (
                 snapshot.request_ms
                 and snapshot.request_ms != last_key_save_ms
-                and time.ticks_diff(loop_ms, last_key_save_ms) >= KEY_DEBOUNCE_MS
+                and loop_ms - last_key_save_ms >= KEY_DEBOUNCE_MS
             ):
                 last_key_save_ms = snapshot.request_ms
                 try:
@@ -309,9 +313,9 @@ def main():
                     print("snapshot failed:", exc)
 
             now_ms = time.ticks_ms()
-            if time.ticks_diff(now_ms, last_tx_ms) >= UART_TX_PERIOD_MS:
+            if now_ms - last_tx_ms >= UART_TX_PERIOD_MS:
                 last_tx_ms = now_ms
-                frame_age_ms = time.ticks_diff(now_ms, loop_ms)
+                frame_age_ms = now_ms - loop_ms
                 last_tx_text = _build_test_frame(frame_age_ms)
                 try:
                     serial.write(last_tx_text.encode())
@@ -327,13 +331,13 @@ def main():
             except Exception as exc:
                 print("uart read failed:", exc)
 
-            if time.ticks_diff(now_ms, fps_start_ms) >= 1000:
-                elapsed = max(1, time.ticks_diff(now_ms, fps_start_ms))
+            if now_ms - fps_start_ms >= 1000:
+                elapsed = max(1, now_ms - fps_start_ms)
                 fps = fps_frames * 1000.0 / elapsed
                 fps_frames = 0
                 fps_start_ms = now_ms
 
-            if time.ticks_diff(now_ms, stats_start_ms) >= STATS_PERIOD_MS:
+            if now_ms - stats_start_ms >= STATS_PERIOD_MS:
                 stats_start_ms = now_ms
                 print(
                     "frame={} fps={:.1f} read={}ms tx={} rx={}B "
@@ -344,7 +348,7 @@ def main():
                         tx_frames,
                         rx_bytes,
                         (
-                            time.ticks_diff(now_ms, last_read_ms)
+                            now_ms - last_read_ms
                             if last_read_ms
                             else -1
                         ),

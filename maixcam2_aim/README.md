@@ -20,6 +20,8 @@ bring-up 和正式视觉初始阶段只使用 `640x480` 单路 CSI。8 MP、4K �
 
 `Stage 1：摄像头、显示和 UART1 自检`
 
+当前 bring-up 版本：`v0.1.1-maixcam2-bringup`。
+
 - MaixPy `camera.Camera` 以 `640x480` 取图。
 - MaixPy `display.Display` 显示画面和运行统计。
 - 使用 UART1、`115200 8N1`。
@@ -33,6 +35,10 @@ bring-up 和正式视觉初始阶段只使用 `640x480` 单路 CSI。8 MP、4K �
 - 接收并统计 H723 USART1 返回的字节数。
 - 按设备上的 OK/user 键保存一张无叠加的 JPG 原图。
 - H723 代码和协议均不修改。
+
+MaixPy 的 `time.ticks_diff(last, now)` 参数顺序与 CanMV 不同。本程序对
+Linux 单调 `ticks_ms()` 直接做减法，避免发送周期和 FPS 计算因负时间差而
+永远不触发。
 
 ## 接线
 
