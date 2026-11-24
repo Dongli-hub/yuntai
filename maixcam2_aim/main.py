@@ -9,6 +9,7 @@ import gc
 import math
 import os
 import json
+import threading
 
 import cv2
 import numpy as np
@@ -22,7 +23,7 @@ from maix import app, camera, display, err, image, key, pinmap, sys, time, uart
 
 # 每次修改本文件时更新版本号，使启动日志能确认
 # 板端实际运行的版本。
-VISION_VERSION = "v0.2.2-maixcam2-opencv"
+VISION_VERSION = "v0.2.3-maixcam2-opencv"
 
 FRAME_WIDTH = 640
 FRAME_HEIGHT = 480
@@ -93,6 +94,7 @@ UART1_TX_PIN = ""
 UART1_RX_PIN = ""
 VISION_LOST_VALUE = 404
 VISION_LOST_SEND_INTERVAL_MS = 100
+KEY_EXIT_LONG_PRESS_MS = 2000
 
 # 几何激光射线求交开关。关闭时只接受实时亮斑检测结果。
 GEOMETRY_LANDING_ENABLED = False
@@ -3764,11 +3766,64 @@ def draw_laser_prediction(img, laser_point, scale=1.0):
 # ---------------------------------------------------------------------------
 
 
+class AimKeyHandler(object):
+    """Short press snapshots; long press returns to the MaixCAM launcher."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._pressed = False
+        self._long_handled = False
+        self._snapshot_requested = False
+
+    def on_key(self, key_id, state):
+        key_ok = getattr(getattr(key, "Keys", object), "KEY_OK", 0x160)
+        key_pressed = getattr(
+            getattr(key, "State", object), "KEY_PRESSED", 1
+        )
+        key_released = getattr(
+            getattr(key, "State", object), "KEY_RELEASED", 0
+        )
+        key_long = getattr(
+            getattr(key, "State", object), "KEY_LONG_PRESSED", 2
+        )
+        if key_id != key_ok:
+            return
+
+        if state == key_pressed:
+            with self._lock:
+                self._pressed = True
+                self._long_handled = False
+            return
+
+        if state == key_long:
+            with self._lock:
+                should_exit = self._pressed and not self._long_handled
+                self._long_handled = True
+            if should_exit:
+                print("Func long press: return to launcher")
+                app.set_exit_flag(True)
+            return
+
+        if state == key_released:
+            with self._lock:
+                request_snapshot = self._pressed and not self._long_handled
+                self._pressed = False
+                self._long_handled = False
+                if request_snapshot:
+                    self._snapshot_requested = True
+
+    def take_snapshot_request(self):
+        with self._lock:
+            requested = self._snapshot_requested
+            self._snapshot_requested = False
+            return requested
+
+
 def maixcam2_main():
     serial = None
     cam = None
     disp = None
-    snapshot_request = {"value": False}
+    key_handler = AimKeyHandler()
     _snapshot_key = None
     tracker = TargetTracker()
     live_laser_tracker = (
@@ -3776,15 +3831,12 @@ def maixcam2_main():
     )
     pose_range_estimator = TargetRangeEstimator()
 
-    def on_key(key_id, state):
-        pressed_state = getattr(getattr(key, "State", object), "KEY_PRESSED", 1)
-        if state == pressed_state:
-            snapshot_request["value"] = True
-
     try:
-        _snapshot_key = key.Key(on_key)
+        _snapshot_key = key.Key(key_handler.on_key)
+        if hasattr(_snapshot_key, "long_press_time"):
+            _snapshot_key.long_press_time(KEY_EXIT_LONG_PRESS_MS)
     except Exception as exc:
-        print("key snapshot disabled:", exc)
+        print("Func key disabled:", exc)
 
     frame_count = 0
     fps_frames = 0
@@ -3824,6 +3876,10 @@ def maixcam2_main():
             "opencv={} numpy={}".format(
                 cv2.__version__, np.__version__
             )
+        )
+        print(
+            "Func key: short press=snapshot, hold {}ms=return to launcher"
+            .format(KEY_EXIT_LONG_PRESS_MS)
         )
 
         while not app.need_exit():
@@ -4030,8 +4086,7 @@ def maixcam2_main():
                 time.ticks_ms() - tx_start_ms
             )
 
-            if snapshot_request["value"]:
-                snapshot_request["value"] = False
+            if key_handler.take_snapshot_request():
                 try:
                     if snapshot_dir is None:
                         snapshot_dir = os.path.join(

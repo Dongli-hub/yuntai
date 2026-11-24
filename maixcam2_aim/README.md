@@ -111,11 +111,14 @@ MaixCAM2 的摄像头和安装位置与 K230 不同，因此目前嵌入的
 
 1. 用 MaixVision 打开桌面的 `maixcam2_aim/main.py`。
 2. 屏幕会显示目标框、靶心、激光点、状态、FPS 和候选数。
-3. 按 Func 键保存无叠加 BGR 原图：
+3. 短按 C2 Func/Boot 键保存无叠加 BGR 原图：
 
 ```text
 /root/maixcam2_aim/snapshots/
 ```
+
+4. 长按 C2 Func/Boot 键 2000 ms，退出当前程序并返回 MaixCAM2 主界面。
+   长按不会额外触发截图。
 
 启动会打印：
 

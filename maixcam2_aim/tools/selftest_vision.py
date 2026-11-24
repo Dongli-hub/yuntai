@@ -15,6 +15,7 @@ def _install_maix_stubs():
         "reads": 0,
         "writes": [],
         "displayed": 0,
+        "exit": False,
     }
 
     def ticks_ms():
@@ -22,7 +23,10 @@ def _install_maix_stubs():
         return state["clock_ms"]
 
     def need_exit():
-        return state["reads"] >= 8
+        return state["exit"] or state["reads"] >= 8
+
+    def set_exit_flag(value):
+        state["exit"] = bool(value)
 
     class FakeCamera:
         def __init__(self, *_args, **_kwargs):
@@ -56,11 +60,20 @@ def _install_maix_stubs():
             return None
 
     class FakeKey:
-        def __init__(self, _callback):
-            pass
+        def __init__(self, callback):
+            self.callback = callback
+            self.long_press_ms = 2000
+            state["key_callback"] = callback
+
+        def long_press_time(self, value):
+            self.long_press_ms = int(value)
+            return self.long_press_ms
 
     maix = types.ModuleType("maix")
-    maix.app = types.SimpleNamespace(need_exit=need_exit)
+    maix.app = types.SimpleNamespace(
+        need_exit=need_exit,
+        set_exit_flag=set_exit_flag,
+    )
     maix.camera = types.SimpleNamespace(Camera=FakeCamera)
     maix.display = types.SimpleNamespace(Display=FakeDisplay)
     maix.err = types.SimpleNamespace(check_raise=lambda *_args: None)
@@ -70,7 +83,12 @@ def _install_maix_stubs():
         cv2image=lambda img, **_kwargs: img,
     )
     maix.key = types.SimpleNamespace(
-        State=types.SimpleNamespace(KEY_PRESSED=1),
+        Keys=types.SimpleNamespace(KEY_OK=0x160),
+        State=types.SimpleNamespace(
+            KEY_RELEASED=0,
+            KEY_PRESSED=1,
+            KEY_LONG_PRESSED=2,
+        ),
         Key=FakeKey,
     )
     maix.pinmap = types.SimpleNamespace(
@@ -264,6 +282,32 @@ def main():
             gimbal_error["pitch_deg"],
         )
     )
+
+    maix = sys.modules["maix"]
+    key_handler = vision["AimKeyHandler"]()
+    key_handler.on_key(
+        maix.key.Keys.KEY_OK,
+        maix.key.State.KEY_PRESSED,
+    )
+    key_handler.on_key(
+        maix.key.Keys.KEY_OK,
+        maix.key.State.KEY_RELEASED,
+    )
+    if not key_handler.take_snapshot_request():
+        raise RuntimeError("short press did not request snapshot")
+    key_handler.on_key(
+        maix.key.Keys.KEY_OK,
+        maix.key.State.KEY_PRESSED,
+    )
+    key_handler.on_key(
+        maix.key.Keys.KEY_OK,
+        maix.key.State.KEY_LONG_PRESSED,
+    )
+    if not stub_state["exit"]:
+        raise RuntimeError("long press did not request launcher exit")
+    if key_handler.take_snapshot_request():
+        raise RuntimeError("long press incorrectly requested snapshot")
+    stub_state["exit"] = False
 
     output_path = os.path.join(
         os.path.dirname(__file__),

@@ -1,6 +1,6 @@
 id: maixcam2_aim
 name: MaixCAM2 OpenCV Aiming
-version: 0.2.2
+version: 0.2.3
 author: Dongli-hub
 desc: OpenCV target/laser tracking and UART1 aiming vision for MaixCAM2
 files:
