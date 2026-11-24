@@ -1,0 +1,7 @@
+id: maixcam2_aim_bringup
+name: MaixCAM2 Aiming Bring-up
+version: 0.1.0
+author: Dongli-hub
+desc: Camera, display and UART1 bring-up for the aiming-camera migration
+files:
+  - main.py

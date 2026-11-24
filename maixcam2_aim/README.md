@@ -1,0 +1,105 @@
+# MaixCAM2 瞄准相机移植
+
+本目录用于 MaixCAM2 版本。现有 `k230_aim/` 保持原样，可随时回退。
+
+## 当前阶段
+
+`Stage 1：摄像头、显示和 UART1 自检`
+
+- MaixPy `camera.Camera` 以 `640x480` 取图。
+- MaixPy `display.Display` 显示画面和运行统计。
+- 使用 UART1、`115200 8N1`。
+- 发送与正式 K230 程序相同的 18 字段 ASCII 协议，并附加 XOR 校验。
+- 默认发送安全的自稳/丢靶帧：
+
+```text
+404,404,1,<image_age>,0,...,0*HH
+```
+
+- 接收并统计 H723 USART1 返回的字节数。
+- 按设备上的 OK/user 键保存一张无叠加的 JPG 原图。
+- H723 代码和协议均不修改。
+
+## 接线
+
+```text
+MaixCAM2 UART1 TX  -> H723 USART1 RX
+MaixCAM2 UART1 RX  <- H723 USART1 TX
+MaixCAM2 GND       -> H723 GND
+```
+
+串口参数：
+
+```text
+115200 8N1
+```
+
+经典 MaixCAM / MaixCAM-Pro 的 UART1 默认引脚为：
+
+```text
+A19 = UART1_TX
+A18 = UART1_RX
+```
+
+MaixCAM2 的 UART1 引脚经 MaixCDK pinmap 源码确认如下：
+
+```text
+A30 = UART1_TX
+A31 = UART1_RX
+```
+
+未知板型会在启动时从 pinmap 自动搜索；如果仍找不到，启动会明确报错，不会
+静默切换到 UART0 或其它串口。
+
+## 运行
+
+1. 使用 MaixVision 连接设备。
+2. 打开 `main.py` 并运行。
+3. 屏幕应显示画面、实际 FPS、取图耗时、UART 收发统计。
+4. 按下 OK/user 键后，原图保存到：
+
+```text
+/root/maixcam2_aim/snapshots/
+```
+
+## H723 侧预期
+
+默认 `UART_TEST_MODE = "lost"`，H723 应能：
+
+- 收到完整的 ASCII 行；
+- XOR 校验通过；
+- 在日志中看到视觉链路收到数据；
+- 进入或保持自稳安全状态，不会根据虚假目标驱动云台。
+
+如果 MaixVision 中只能看到画面，但 H723 没有反应，按以下顺序检查：
+
+1. TX/RX 是否交叉连接；
+2. 是否共地；
+3. MaixPy 是否使用 `/dev/ttyS1`；
+4. UART1 的 TX/RX 引脚是否与当前设备版本一致；
+5. 两端是否均为 `115200 8N1`。
+
+## 测试模式
+
+`UART_TEST_MODE = "lost"`：
+
+- 安全默认模式；
+- 发送视觉丢失帧；
+- 用于验证协议、H723 接收和双向链路。
+
+`UART_TEST_MODE = "center"`：
+
+- 发送一个有效中心目标；
+- 仅用于确认云台可以安全运动后；
+- 用于验证 H723 是否能识别有效视觉帧。
+
+## 后续阶段
+
+Stage 1 实机通过后再进行：
+
+1. OpenCV 矩形检测等价移植；
+2. LAB 激光亮斑检测；
+3. 图像方向和内参重新标定；
+4. 位姿测距和激光角度标定；
+5. 与 H723 联调；
+6. 删除只属于 K230/CanMV 的旧接口。
