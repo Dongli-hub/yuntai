@@ -206,6 +206,37 @@ def main():
         )
     )
 
+    selected, reason = vision["_select_live_laser_spot"](
+        [
+            {
+                "cx": 327.0,
+                "cy": 249.0,
+                "w": 3,
+                "h": 2,
+                "pixels": 6,
+                "density": 1.0,
+                "source": "white",
+            },
+            {
+                "cx": 327.0,
+                "cy": 229.0,
+                "w": 2,
+                "h": 2,
+                "pixels": 4,
+                "density": 1.0,
+                "source": "white",
+            },
+        ],
+        target["corners"],
+        previous_center=(327.0, 249.0),
+    )
+    if selected is None or abs(selected["cy"] - 249.0) > 0.1:
+        raise RuntimeError("laser continuity selected the wrong blob")
+    print("continuity: reason={} selected_y={:.1f}".format(
+        reason,
+        selected["cy"],
+    ))
+
     gimbal_error = vision["calculate_gimbal_error"](target, laser_point)
     frame = vision["build_vision_frame"](
         gimbal_error["yaw_deg"],

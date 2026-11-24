@@ -22,7 +22,7 @@ from maix import app, camera, display, err, image, key, pinmap, sys, time, uart
 
 # 每次修改本文件时更新版本号，使启动日志能确认
 # 板端实际运行的版本。
-VISION_VERSION = "v0.2.1-maixcam2-opencv"
+VISION_VERSION = "v0.2.2-maixcam2-opencv"
 
 FRAME_WIDTH = 640
 FRAME_HEIGHT = 480
@@ -113,9 +113,14 @@ LIVE_LASER_LOCAL_MIN_GRAY = 170
 LIVE_LASER_ASPECT_RATIO_MIN = 0.35
 LIVE_LASER_ASPECT_RATIO_MAX = 3.00
 LIVE_LASER_ROI_MARGIN_PX = 4
-LIVE_LASER_TRACK_ROI_RADIUS_PX = 80
-LIVE_LASER_NEAR_TRACK_ROI_RADIUS_PX = 64
-LIVE_LASER_TRACK_GATE_PX = 140.0
+LIVE_LASER_TRACK_ROI_RADIUS_PX = 56
+LIVE_LASER_NEAR_TRACK_ROI_RADIUS_PX = 40
+LIVE_LASER_TRACK_GATE_PX = 24.0
+LIVE_LASER_ASSOCIATION_GATE_PX = 18.0
+LIVE_LASER_ANCHOR_HOLD_FRAMES = 8
+LIVE_LASER_PROXIMITY_SCORE_WEIGHT = 0.70
+LIVE_LASER_DENSITY_SCORE_WEIGHT = 0.20
+LIVE_LASER_PIXELS_SCORE_WEIGHT = 0.10
 LIVE_LASER_SMOOTHING_ALPHA_STATIC = 0.45
 LIVE_LASER_SMOOTHING_ALPHA_MOVING = 0.80
 LIVE_LASER_CENTER_DEADBAND_PX = 1.0
@@ -2197,7 +2202,7 @@ def _select_live_laser_spot(
                 (item["cx"], item["cy"]),
                 previous_center,
             )
-            if distance > LIVE_LASER_TRACK_GATE_PX:
+            if distance > LIVE_LASER_ASSOCIATION_GATE_PX:
                 last_reason = "jump"
                 continue
             proximity = 1.0 - distance / LIVE_LASER_TRACK_GATE_PX
@@ -2206,9 +2211,10 @@ def _select_live_laser_spot(
 
         item["aspect"] = aspect
         item["score"] = (
-            item["density"] * 0.55 +
-            min(item["pixels"] / 500.0, 1.0) * 0.25 +
-            proximity * 0.20
+            item["density"] * LIVE_LASER_DENSITY_SCORE_WEIGHT +
+            min(item["pixels"] / 500.0, 1.0) *
+            LIVE_LASER_PIXELS_SCORE_WEIGHT +
+            proximity * LIVE_LASER_PROXIMITY_SCORE_WEIGHT
         )
         item["source"] = item.get("source", "white")
         item["reason"] = "ok"
@@ -2381,6 +2387,8 @@ class LiveLaserSpotTracker(object):
 
     def __init__(self):
         self.last = None
+        self.anchor = None
+        self.anchor_misses = 0
         self.status = "wait"
 
     def _as_point(self, spot, target):
@@ -2401,12 +2409,18 @@ class LiveLaserSpotTracker(object):
         corners = target.get("corners") if target is not None else None
         if corners is None or len(corners) != 4:
             self.last = None
+            self.anchor = None
+            self.anchor_misses = 0
             self.status = "lost:roi"
             return None, self.status
 
         previous_center = None
-        if self.last is not None:
-            previous_center = (self.last["cx"], self.last["cy"])
+        anchor_spot = self.last if self.last is not None else self.anchor
+        if anchor_spot is not None:
+            previous_center = (
+                anchor_spot["cx"],
+                anchor_spot["cy"],
+            )
 
         measured, reason = _find_live_laser_spot(
             bgr,
@@ -2421,12 +2435,18 @@ class LiveLaserSpotTracker(object):
             reason = "target_jump"
 
         if measured is not None:
-            item = _smooth_live_laser_spot(self.last, measured)
+            item = _smooth_live_laser_spot(anchor_spot, measured)
             self.last = item
+            self.anchor = item
+            self.anchor_misses = 0
             self.status = "live:" + item.get("source", "unknown")
             return self._as_point(item, target), self.status
 
         self.last = None
+        self.anchor_misses += 1
+        if self.anchor_misses > LIVE_LASER_ANCHOR_HOLD_FRAMES:
+            self.anchor = None
+            self.anchor_misses = 0
         self.status = "lost:" + reason
         return None, self.status
 
@@ -3778,6 +3798,10 @@ def maixcam2_main():
     snapshot_index = 1
     laser_window_attempts = 0
     laser_window_hits = 0
+    laser_step_count = 0
+    laser_jump_count = 0
+    laser_max_step = 0.0
+    previous_laser_point = None
 
     try:
         print("vision:", VISION_VERSION)
@@ -3910,6 +3934,22 @@ def maixcam2_main():
                     )
                     if laser_point is not None:
                         laser_window_hits += 1
+                        if previous_laser_point is not None:
+                            step = _distance_between(
+                                (
+                                    laser_point["x"],
+                                    laser_point["y"],
+                                ),
+                                (
+                                    previous_laser_point["x"],
+                                    previous_laser_point["y"],
+                                ),
+                            )
+                            laser_step_count += 1
+                            laser_max_step = max(laser_max_step, step)
+                            if step > 5.0:
+                                laser_jump_count += 1
+                        previous_laser_point = laser_point
                     if laser_point is not None and control_target is not None:
                         geometry_state = 12
                         geometry_reject = "live laser spot"
@@ -4118,7 +4158,8 @@ def maixcam2_main():
                 print(
                     "frame={} fps={:.1f} state={} cand={} "
                     "detect={:.1f}ms pose={:.1f}ms age={:.1f}ms "
-                    "target={} live={} laser={} hit={:.1f}%({}/{})".format(
+                    "target={} live={} laser={} hit={:.1f}%({}/{}) "
+                    "jump>5={}/{} maxstep={:.1f}px".format(
                         frame_count,
                         fps,
                         tracker.state,
@@ -4146,10 +4187,16 @@ def maixcam2_main():
                         laser_hit_rate,
                         laser_window_hits,
                         laser_window_attempts,
+                        laser_jump_count,
+                        laser_step_count,
+                        laser_max_step,
                     )
                 )
                 laser_window_attempts = 0
                 laser_window_hits = 0
+                laser_step_count = 0
+                laser_jump_count = 0
+                laser_max_step = 0.0
 
             if frame_count % GC_EVERY_N_FRAMES == 0:
                 gc.collect()
