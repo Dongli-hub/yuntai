@@ -111,7 +111,9 @@ def _build_target_image():
         [169, 360],
     ], dtype=np.int32)
     cv2.fillConvexPoly(image, outer, (15, 15, 15))
-    cv2.fillConvexPoly(image, inner, (235, 235, 235))
+    # Paper intentionally enters the white LAB band, so the regression follows
+    # the Top-Hat path instead of the simpler isolated-LAB-component path.
+    cv2.fillConvexPoly(image, inner, (240, 240, 240))
     cv2.circle(image, (327, 249), 5, (255, 255, 255), -1)
     return image
 
@@ -195,11 +197,12 @@ def main():
     if laser_point is None:
         raise RuntimeError("synthetic laser spot was not detected")
     print(
-        "laser: status={} center=({:.1f},{:.1f}) pixels={}".format(
+        "laser: status={} center=({:.1f},{:.1f}) pixels={} source={}".format(
             laser_status,
             laser_point["cx"],
             laser_point["cy"],
             laser_point["pixels"],
+            laser_point["source"],
         )
     )
 

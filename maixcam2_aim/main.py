@@ -22,7 +22,7 @@ from maix import app, camera, display, err, image, key, pinmap, sys, time, uart
 
 # 每次修改本文件时更新版本号，使启动日志能确认
 # 板端实际运行的版本。
-VISION_VERSION = "v0.2.0-maixcam2-opencv"
+VISION_VERSION = "v0.2.1-maixcam2-opencv"
 
 FRAME_WIDTH = 640
 FRAME_HEIGHT = 480
@@ -100,22 +100,26 @@ GEOMETRY_LANDING_ENABLED = False
 # 靶纸高亮曝光白斑检测。阈值仍使用 CanMV/K230 的 L=0..100、
 # A/B=-128..127 标度，OpenCV 路径内部自动转换到 uint8 LAB。
 LIVE_LASER_SPOT_ENABLED = True
-LIVE_LASER_WHITE_THRESHOLD = (95, 100, -15, 15, -15, 15)
-LIVE_LASER_WHITE_MIN_PIXELS = 6
-LIVE_LASER_WHITE_MAX_PIXELS = 1500
-LIVE_LASER_WHITE_MIN_DENSITY = 0.45
-LIVE_LASER_WHITE_MAX_BOX_SIDE = 50
-LIVE_LASER_WHITE_MAX_AREA_FRACTION = 0.05
+LIVE_LASER_WHITE_THRESHOLD = (94, 100, -20, 20, -20, 20)
+LIVE_LASER_WHITE_MIN_PIXELS = 3
+LIVE_LASER_WHITE_MAX_PIXELS = 2200
+LIVE_LASER_WHITE_MIN_DENSITY = 0.30
+LIVE_LASER_WHITE_MAX_BOX_SIDE = 60
+LIVE_LASER_WHITE_MAX_AREA_FRACTION = 0.07
+LIVE_LASER_MORPH_KERNEL = 3
+LIVE_LASER_LOCAL_TOPHAT_KERNEL = 15
+LIVE_LASER_LOCAL_THRESHOLD = 12
+LIVE_LASER_LOCAL_MIN_GRAY = 170
 LIVE_LASER_ASPECT_RATIO_MIN = 0.35
 LIVE_LASER_ASPECT_RATIO_MAX = 3.00
 LIVE_LASER_ROI_MARGIN_PX = 4
-LIVE_LASER_TRACK_ROI_RADIUS_PX = 56
-LIVE_LASER_NEAR_TRACK_ROI_RADIUS_PX = 40
-LIVE_LASER_TRACK_GATE_PX = 120.0
-LIVE_LASER_SMOOTHING_ALPHA_STATIC = 0.35
+LIVE_LASER_TRACK_ROI_RADIUS_PX = 80
+LIVE_LASER_NEAR_TRACK_ROI_RADIUS_PX = 64
+LIVE_LASER_TRACK_GATE_PX = 140.0
+LIVE_LASER_SMOOTHING_ALPHA_STATIC = 0.45
 LIVE_LASER_SMOOTHING_ALPHA_MOVING = 0.80
 LIVE_LASER_CENTER_DEADBAND_PX = 1.0
-LIVE_LASER_MAX_STEP_PX = 18.0
+LIVE_LASER_MAX_STEP_PX = 24.0
 
 # 目标外框 300×210 mm，实际内框 260×170 mm，
 # 因此黑胶带宽度为 (300-260)/2 = (210-170)/2 = 20 mm。
@@ -2206,7 +2210,7 @@ def _select_live_laser_spot(
             min(item["pixels"] / 500.0, 1.0) * 0.25 +
             proximity * 0.20
         )
-        item["source"] = "white"
+        item["source"] = item.get("source", "white")
         item["reason"] = "ok"
         candidates.append(item)
 
@@ -2219,6 +2223,46 @@ def _select_live_laser_spot(
     return candidates[0], "ok"
 
 
+def _laser_blobs_from_mask(mask, offset_x, offset_y, source):
+    kernel_size = LIVE_LASER_MORPH_KERNEL
+    if kernel_size >= 3:
+        if kernel_size % 2 == 0:
+            kernel_size += 1
+        morphology_kernel = np.ones(
+            (kernel_size, kernel_size),
+            dtype=np.uint8,
+        )
+        mask = cv2.morphologyEx(
+            mask,
+            cv2.MORPH_CLOSE,
+            morphology_kernel,
+        )
+    count, _labels, stats, centroids = cv2.connectedComponentsWithStats(
+        mask,
+        connectivity=8,
+    )
+    blobs = []
+    for index in range(1, count):
+        left, top, width, height, pixels = [
+            int(value) for value in stats[index]
+        ]
+        if pixels < LIVE_LASER_WHITE_MIN_PIXELS:
+            continue
+        center_x, center_y = centroids[index]
+        blobs.append({
+            "x": left + offset_x,
+            "y": top + offset_y,
+            "w": width,
+            "h": height,
+            "pixels": pixels,
+            "cx": float(center_x) + offset_x,
+            "cy": float(center_y) + offset_y,
+            "density": pixels / float(max(1, width * height)),
+            "source": source,
+        })
+    return blobs
+
+
 def _find_live_laser_spot(bgr, target, previous_center=None):
     roi = _make_live_laser_roi(target, previous_center)
     if roi is None:
@@ -2228,8 +2272,8 @@ def _find_live_laser_spot(bgr, target, previous_center=None):
         roi_bgr = bgr[y0:y0 + roi_h, x0:x0 + roi_w]
         if roi_bgr.size == 0:
             return None, "roi"
-        lab = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2LAB)
 
+        lab = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2LAB)
         l_min, l_max, a_min, a_max, b_min, b_max = \
             LIVE_LASER_WHITE_THRESHOLD
         lower = np.array([
@@ -2242,36 +2286,63 @@ def _find_live_laser_spot(bgr, target, previous_center=None):
             max(0, min(255, int(a_max) + 128)),
             max(0, min(255, int(b_max) + 128)),
         ], dtype=np.uint8)
-        mask = cv2.inRange(lab, lower, upper)
-        count, _labels, stats, centroids = cv2.connectedComponentsWithStats(
-            mask,
-            connectivity=8,
+        lab_mask = cv2.inRange(lab, lower, upper)
+        lab_blobs = _laser_blobs_from_mask(
+            lab_mask,
+            x0,
+            y0,
+            "white",
         )
-        blobs = []
-        for index in range(1, count):
-            left, top, width, height, pixels = [
-                int(value) for value in stats[index]
-            ]
-            if pixels < LIVE_LASER_WHITE_MIN_PIXELS:
-                continue
-            center_x, center_y = centroids[index]
-            blobs.append({
-                "x": left + x0,
-                "y": top + y0,
-                "w": width,
-                "h": height,
-                "pixels": pixels,
-                "cx": float(center_x) + x0,
-                "cy": float(center_y) + y0,
-                "density": pixels / float(max(1, width * height)),
-            })
+        lab_spot, lab_reason = _select_live_laser_spot(
+            lab_blobs,
+            target["corners"],
+            previous_center,
+        )
+        if lab_spot is not None:
+            return lab_spot, "ok"
+
+        # White paper can saturate to the same LAB band as the laser and join
+        # the spot into one oversized component. Top-Hat removes slowly varying
+        # background and isolates only the small locally brighter laser core.
+        gray = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2GRAY)
+        top_hat_kernel = LIVE_LASER_LOCAL_TOPHAT_KERNEL
+        if top_hat_kernel % 2 == 0:
+            top_hat_kernel += 1
+        kernel = cv2.getStructuringElement(
+            cv2.MORPH_ELLIPSE,
+            (top_hat_kernel, top_hat_kernel),
+        )
+        top_hat = cv2.morphologyEx(gray, cv2.MORPH_TOPHAT, kernel)
+        local_mask = cv2.inRange(
+            top_hat,
+            LIVE_LASER_LOCAL_THRESHOLD,
+            255,
+        )
+        bright_mask = cv2.inRange(
+            gray,
+            LIVE_LASER_LOCAL_MIN_GRAY,
+            255,
+        )
+        local_mask = cv2.bitwise_and(local_mask, bright_mask)
+        local_blobs = _laser_blobs_from_mask(
+            local_mask,
+            x0,
+            y0,
+            "local",
+        )
+        local_spot, local_reason = _select_live_laser_spot(
+            local_blobs,
+            target["corners"],
+            previous_center,
+        )
+        if local_spot is not None:
+            return local_spot, "ok"
+        return None, "lab:{} local:{}".format(
+            lab_reason,
+            local_reason,
+        )
     except Exception:
         return None, "opencv"
-    return _select_live_laser_spot(
-        blobs,
-        target["corners"],
-        previous_center,
-    )
 
 
 def _smooth_live_laser_spot(previous, measured):
@@ -2320,6 +2391,10 @@ class LiveLaserSpotTracker(object):
             "cy": spot["cy"],
             "distance_m": target["distance_m"],
             "source": spot.get("source", "unknown"),
+            "pixels": spot.get("pixels", 0),
+            "density": spot.get("density", 0.0),
+            "w": spot.get("w", 0),
+            "h": spot.get("h", 0),
         }
 
     def update(self, bgr, target):
@@ -3701,6 +3776,8 @@ def maixcam2_main():
     mean_brightness = 0
     snapshot_dir = None
     snapshot_index = 1
+    laser_window_attempts = 0
+    laser_window_hits = 0
 
     try:
         print("vision:", VISION_VERSION)
@@ -3825,11 +3902,14 @@ def maixcam2_main():
                 )
             )
             if laser_probe_target is not None:
+                laser_window_attempts += 1
                 if live_laser_tracker is not None:
                     laser_point, live_status = live_laser_tracker.update(
                         bgr,
                         laser_probe_target,
                     )
+                    if laser_point is not None:
+                        laser_window_hits += 1
                     if laser_point is not None and control_target is not None:
                         geometry_state = 12
                         geometry_reject = "live laser spot"
@@ -3994,8 +4074,18 @@ def maixcam2_main():
                     )
                     cv2.putText(
                         display_bgr,
-                        "fps={:.1f} cand={} laser={}".format(
-                            fps, len(candidates), live_status
+                        "fps={:.1f} cand={} laser={} {}".format(
+                            fps,
+                            len(candidates),
+                            live_status,
+                            (
+                                "{:.0f},{:.0f} {}px".format(
+                                    laser_point["x"],
+                                    laser_point["y"],
+                                    laser_point.get("pixels", 0),
+                                )
+                                if laser_point is not None else "-"
+                            ),
                         ),
                         (8, 48),
                         cv2.FONT_HERSHEY_SIMPLEX,
@@ -4021,9 +4111,14 @@ def maixcam2_main():
                 fps = fps_frames * 1000.0 / elapsed
                 fps_frames = 0
                 fps_start_ms = now_ms
+                laser_hit_rate = (
+                    laser_window_hits * 100.0 / laser_window_attempts
+                    if laser_window_attempts else 0.0
+                )
                 print(
                     "frame={} fps={:.1f} state={} cand={} "
-                    "detect={:.1f}ms pose={:.1f}ms age={:.1f}ms target={}".format(
+                    "detect={:.1f}ms pose={:.1f}ms age={:.1f}ms "
+                    "target={} live={} laser={} hit={:.1f}%({}/{})".format(
                         frame_count,
                         fps,
                         tracker.state,
@@ -4038,14 +4133,29 @@ def maixcam2_main():
                             )
                             if target is not None else "none"
                         ),
+                        live_status,
+                        (
+                            "({:.1f},{:.1f}) {}px dens={:.2f}".format(
+                                laser_point["x"],
+                                laser_point["y"],
+                                laser_point.get("pixels", 0),
+                                laser_point.get("density", 0.0),
+                            )
+                            if laser_point is not None else "-"
+                        ),
+                        laser_hit_rate,
+                        laser_window_hits,
+                        laser_window_attempts,
                     )
                 )
+                laser_window_attempts = 0
+                laser_window_hits = 0
 
             if frame_count % GC_EVERY_N_FRAMES == 0:
                 gc.collect()
             pace_frame(now_ms)
 
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, SystemExit):
         print("vision stopped")
     except BaseException as exc:
         print("vision fatal:", repr(exc))
