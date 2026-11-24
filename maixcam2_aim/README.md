@@ -1,126 +1,118 @@
 # MaixCAM2 瞄准相机移植
 
-本目录用于 MaixCAM2 版本。现有 `k230_aim/` 保持原样，可随时回退。
+本目录是 MaixCAM2 独立实现，原 `k230_aim/` 保持不变，可随时回退。
+
+## 文件
+
+- `main.py`：OpenCV 生产视觉链。
+- `bringup.py`：已验证的摄像头、显示和 UART1 自检程序。
+- `tools/selftest_vision.py`：主机侧合成靶纸、位姿、激光、协议和运行链回归。
+- `app.yaml`：MaixVision 应用描述。
 
 ## 目标硬件
 
-当前迁移目标为 AX630C 平台的 MaixCAM2：
-
-- 双核 1.2 GHz A53，运行 Linux；
+- AX630C，双核 1.2 GHz A53，运行 Linux；
 - 1 GB 或 4 GB LPDDR4；
-- 最高 8 MP、4K@30fps 摄像头；
+- 最高 8 MP/4K@30fps 摄像头；
 - 640x480 触摸屏；
 - 20 个 PMOD IO，3.3V 电平；
-- Wi-Fi6/BLE、eMMC、板载 IMU。
+- 板载 eMMC、WiFi6/BLE、IMU。
 
-bring-up 和正式视觉初始阶段只使用 `640x480` 单路 CSI。8 MP、4K 和双 CSI
-会显著增加取图与内存延迟，不作为云台跟随的默认输入。
+正式视觉初始阶段只使用 `640x480` 单路 CSI。4K、8 MP 和双 CSI 不作为
+云台跟随输入，避免增加取图和内存延迟。
 
-## 当前阶段
-
-`Stage 1：摄像头、显示和 UART1 自检`
-
-当前 bring-up 版本：`v0.1.1-maixcam2-bringup`。
-
-- MaixPy `camera.Camera` 以 `640x480` 取图。
-- MaixPy `display.Display` 显示画面和运行统计。
-- 使用 UART1、`115200 8N1`。
-- 发送与正式 K230 程序相同的 18 字段 ASCII 协议，并附加 XOR 校验。
-- 默认发送安全的自稳/丢靶帧：
+## OpenCV 控制流程
 
 ```text
-404,404,1,<image_age>,0,...,0*HH
+Camera 640x480 BGR
+  -> Grayscale + NumPy
+  -> 光照统计
+  -> GaussianBlur + Canny
+  -> findContours + approxPolyDP
+  -> 原 K230 四边形几何筛选
+  -> 白纸/黑框/内外框评分
+  -> SEARCH/CONFIRM/TRACK/RECAPTURE 状态机
+  -> 靶面位姿测距
+  -> OpenCV LAB 激光亮斑检测
+  -> 靶心-激光角度误差
+  -> 18 字段 ASCII+XOR -> H723 USART1
 ```
 
-- 接收并统计 H723 USART1 返回的字节数。
-- 按设备上的 OK/user 键保存一张无叠加的 JPG 原图。
-- H723 代码和协议均不修改。
+原 K230 的以下核心逻辑保持不变：
 
-MaixPy 的 `time.ticks_diff(last, now)` 参数顺序与 CanMV 不同。本程序对
-Linux 单调 `ticks_ms()` 直接做减法，避免发送周期和 FPS 计算因负时间差而
-永远不触发。
+- 4 点轮廓、面积、长宽比、矩形度、角度和距离筛选；
+- 内框优先、内框锁定、外框换层投票；
+- 搜索、确认、跟踪、ROI 重捕获和全图重捕获；
+- 靶心/尺寸平滑、速度外推和短时预测；
+- 靶面单应矩阵位姿、距离两点校正和 Gauss-Newton 细化；
+- 激光亮斑的像素数、密度、尺寸、长宽比、区域内和跨帧跳变筛选；
+- 靶纸尺寸、串口字段和 H723 通信协议。
 
-## 接线
+CanMV 专有部分替换如下：
+
+| K230 / CanMV | MaixCAM2 |
+| --- | --- |
+| `Sensor` | `maix.camera.Camera` |
+| `Display` | `maix.display.Display` |
+| `cv_lite` 矩形接口 | `cv2.Canny/findContours/approxPolyDP` |
+| `ulab.numpy` | `numpy` |
+| `image.get_pixel` | NumPy 灰度数组 |
+| `img.find_blobs` | OpenCV LAB `inRange + connectedComponentsWithStats` |
+
+## 接线与串口
 
 ```text
-MaixCAM2 UART1 TX  -> H723 USART1 RX
-MaixCAM2 UART1 RX  <- H723 USART1 TX
-MaixCAM2 GND       -> H723 GND
+MaixCAM2 UART1 TX A30 -> H723 USART1 RX PA10
+MaixCAM2 UART1 RX A31 <- H723 USART1 TX PA9
+MaixCAM2 GND          -> H723 GND
 ```
 
-串口参数：
-
 ```text
+/dev/ttyS1
 115200 8N1
 ```
 
-经典 MaixCAM / MaixCAM-Pro 的 UART1 默认引脚为：
+程序会先验证 A30/A31 是否具备 `UART1_TX/UART1_RX` 功能，再兼容经典
+MaixCAM 的 A19/A18；不会静默切换到 UART0/UART4。
 
-```text
-A19 = UART1_TX
-A18 = UART1_RX
-```
+## 当前标定状态
 
-MaixCAM2 的 UART1 引脚经 MaixCDK pinmap 源码确认如下：
+MaixCAM2 的摄像头和安装位置与 K230 不同，因此目前嵌入的
+`fx/fy/cx/cy`、畸变、激光原点和方向仍是 K230 标定值。第一版主要用于：
 
-```text
-A30 = UART1_TX
-A31 = UART1_RX
-```
+- 验证 OpenCV 矩形和激光检测是否工作；
+- 检查左右/上下图像方向；
+- 观察内外框与跟踪状态；
+- 与 K230 的检测结果做像素级对照。
 
-程序启动时会先检查 A30/A31 是否确实具备 `UART1_TX/UART1_RX` 功能，再检查
-经典 MaixCAM 的 A19/A18；未知板型会继续搜索 pinmap。如果仍找不到，启动会
-明确报错，不会静默切换到 UART0 或其它串口。
+在重新标定前，距离和角度只能作为调试值，不能作为最终精度结论。
 
 ## 运行
 
-1. 使用 MaixVision 连接设备。
-2. 打开 `main.py` 并运行。
-3. 屏幕应显示画面、实际 FPS、取图耗时、UART 收发统计。
-4. 按下 OK/user 键后，原图保存到：
+1. 用 MaixVision 打开桌面的 `maixcam2_aim/main.py`。
+2. 屏幕会显示目标框、靶心、激光点、状态、FPS 和候选数。
+3. 按 Func 键保存无叠加 BGR 原图：
 
 ```text
 /root/maixcam2_aim/snapshots/
 ```
 
-## H723 侧预期
+启动会打印：
 
-默认 `UART_TEST_MODE = "lost"`，H723 应能：
+- OpenCV、NumPy 版本；
+- 实际 UART1 引脚；
+- 每秒一次检测耗时、位姿耗时和图像年龄。
 
-- 收到完整的 ASCII 行；
-- XOR 校验通过；
-- 在日志中看到视觉链路收到数据；
-- 进入或保持自稳安全状态，不会根据虚假目标驱动云台。
+## 首轮检查顺序
 
-如果 MaixVision 中只能看到画面，但 H723 没有反应，按以下顺序检查：
+1. 红色/黄色框是否稳定套住靶纸。
+2. 内框是否优先于外框。
+3. 状态能否从 `SEARCH -> CONFIRM -> TRACK`。
+4. 靶心十字与矩形中心是否一致。
+5. 激光点是否只落在靶纸内部。
+6. H723 的 `vision_ascii_lines` 是否随有效帧增长。
+7. `vision_checksum_errors` 是否保持 0。
 
-1. TX/RX 是否交叉连接；
-2. 是否共地；
-3. MaixPy 是否使用 `/dev/ttyS1`；
-4. UART1 的 TX/RX 引脚是否与当前设备版本一致；
-5. 两端是否均为 `115200 8N1`。
-
-## 测试模式
-
-`UART_TEST_MODE = "lost"`：
-
-- 安全默认模式；
-- 发送视觉丢失帧；
-- 用于验证协议、H723 接收和双向链路。
-
-`UART_TEST_MODE = "center"`：
-
-- 发送一个有效中心目标；
-- 仅用于确认云台可以安全运动后；
-- 用于验证 H723 是否能识别有效视觉帧。
-
-## 后续阶段
-
-Stage 1 实机通过后再进行：
-
-1. OpenCV 矩形检测等价移植；
-2. LAB 激光亮斑检测；
-3. 图像方向和内参重新标定；
-4. 位姿测距和激光角度标定；
-5. 与 H723 联调；
-6. 删除只属于 K230/CanMV 的旧接口。
+若完全无候选，首先检查图像方向、Canny 阈值和黑框在画面中的实际宽度；
+若只锁定外框，检查内框黑边采样与白纸亮度；若有效帧无法进入 `TRACK`，
+重点查看距离门限、长宽比和连续性筛选计数。
