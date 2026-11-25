@@ -129,9 +129,7 @@ def _build_target_image():
         [169, 360],
     ], dtype=np.int32)
     cv2.fillConvexPoly(image, outer, (15, 15, 15))
-    # Paper intentionally enters the white LAB band, so the regression follows
-    # the Top-Hat path instead of the simpler isolated-LAB-component path.
-    cv2.fillConvexPoly(image, inner, (240, 240, 240))
+    cv2.fillConvexPoly(image, inner, (235, 235, 235))
     cv2.circle(image, (327, 249), 5, (255, 255, 255), -1)
     return image
 

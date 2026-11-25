@@ -23,7 +23,7 @@ from maix import app, camera, display, err, image, key, pinmap, sys, time, uart
 
 # 每次修改本文件时更新版本号，使启动日志能确认
 # 板端实际运行的版本。
-VISION_VERSION = "v0.2.3-maixcam2-opencv"
+VISION_VERSION = "v0.2.4-maixcam2-opencv"
 
 FRAME_WIDTH = 640
 FRAME_HEIGHT = 480
@@ -102,31 +102,22 @@ GEOMETRY_LANDING_ENABLED = False
 # 靶纸高亮曝光白斑检测。阈值仍使用 CanMV/K230 的 L=0..100、
 # A/B=-128..127 标度，OpenCV 路径内部自动转换到 uint8 LAB。
 LIVE_LASER_SPOT_ENABLED = True
-LIVE_LASER_WHITE_THRESHOLD = (94, 100, -20, 20, -20, 20)
-LIVE_LASER_WHITE_MIN_PIXELS = 3
-LIVE_LASER_WHITE_MAX_PIXELS = 2200
-LIVE_LASER_WHITE_MIN_DENSITY = 0.30
-LIVE_LASER_WHITE_MAX_BOX_SIDE = 60
-LIVE_LASER_WHITE_MAX_AREA_FRACTION = 0.07
-LIVE_LASER_MORPH_KERNEL = 3
-LIVE_LASER_LOCAL_TOPHAT_KERNEL = 15
-LIVE_LASER_LOCAL_THRESHOLD = 12
-LIVE_LASER_LOCAL_MIN_GRAY = 170
+LIVE_LASER_WHITE_THRESHOLD = (95, 100, -15, 15, -15, 15)
+LIVE_LASER_WHITE_MIN_PIXELS = 6
+LIVE_LASER_WHITE_MAX_PIXELS = 1500
+LIVE_LASER_WHITE_MIN_DENSITY = 0.45
+LIVE_LASER_WHITE_MAX_BOX_SIDE = 50
+LIVE_LASER_WHITE_MAX_AREA_FRACTION = 0.05
 LIVE_LASER_ASPECT_RATIO_MIN = 0.35
 LIVE_LASER_ASPECT_RATIO_MAX = 3.00
 LIVE_LASER_ROI_MARGIN_PX = 4
 LIVE_LASER_TRACK_ROI_RADIUS_PX = 56
 LIVE_LASER_NEAR_TRACK_ROI_RADIUS_PX = 40
-LIVE_LASER_TRACK_GATE_PX = 24.0
-LIVE_LASER_ASSOCIATION_GATE_PX = 18.0
-LIVE_LASER_ANCHOR_HOLD_FRAMES = 8
-LIVE_LASER_PROXIMITY_SCORE_WEIGHT = 0.70
-LIVE_LASER_DENSITY_SCORE_WEIGHT = 0.20
-LIVE_LASER_PIXELS_SCORE_WEIGHT = 0.10
-LIVE_LASER_SMOOTHING_ALPHA_STATIC = 0.45
+LIVE_LASER_TRACK_GATE_PX = 120.0
+LIVE_LASER_SMOOTHING_ALPHA_STATIC = 0.35
 LIVE_LASER_SMOOTHING_ALPHA_MOVING = 0.80
 LIVE_LASER_CENTER_DEADBAND_PX = 1.0
-LIVE_LASER_MAX_STEP_PX = 24.0
+LIVE_LASER_MAX_STEP_PX = 18.0
 
 # 目标外框 300×210 mm，实际内框 260×170 mm，
 # 因此黑胶带宽度为 (300-260)/2 = (210-170)/2 = 20 mm。
@@ -2204,7 +2195,7 @@ def _select_live_laser_spot(
                 (item["cx"], item["cy"]),
                 previous_center,
             )
-            if distance > LIVE_LASER_ASSOCIATION_GATE_PX:
+            if distance > LIVE_LASER_TRACK_GATE_PX:
                 last_reason = "jump"
                 continue
             proximity = 1.0 - distance / LIVE_LASER_TRACK_GATE_PX
@@ -2213,10 +2204,9 @@ def _select_live_laser_spot(
 
         item["aspect"] = aspect
         item["score"] = (
-            item["density"] * LIVE_LASER_DENSITY_SCORE_WEIGHT +
-            min(item["pixels"] / 500.0, 1.0) *
-            LIVE_LASER_PIXELS_SCORE_WEIGHT +
-            proximity * LIVE_LASER_PROXIMITY_SCORE_WEIGHT
+            item["density"] * 0.55 +
+            min(item["pixels"] / 500.0, 1.0) * 0.25 +
+            proximity * 0.20
         )
         item["source"] = item.get("source", "white")
         item["reason"] = "ok"
@@ -2232,19 +2222,6 @@ def _select_live_laser_spot(
 
 
 def _laser_blobs_from_mask(mask, offset_x, offset_y, source):
-    kernel_size = LIVE_LASER_MORPH_KERNEL
-    if kernel_size >= 3:
-        if kernel_size % 2 == 0:
-            kernel_size += 1
-        morphology_kernel = np.ones(
-            (kernel_size, kernel_size),
-            dtype=np.uint8,
-        )
-        mask = cv2.morphologyEx(
-            mask,
-            cv2.MORPH_CLOSE,
-            morphology_kernel,
-        )
     count, _labels, stats, centroids = cv2.connectedComponentsWithStats(
         mask,
         connectivity=8,
@@ -2301,53 +2278,10 @@ def _find_live_laser_spot(bgr, target, previous_center=None):
             y0,
             "white",
         )
-        lab_spot, lab_reason = _select_live_laser_spot(
+        return _select_live_laser_spot(
             lab_blobs,
             target["corners"],
             previous_center,
-        )
-        if lab_spot is not None:
-            return lab_spot, "ok"
-
-        # White paper can saturate to the same LAB band as the laser and join
-        # the spot into one oversized component. Top-Hat removes slowly varying
-        # background and isolates only the small locally brighter laser core.
-        gray = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2GRAY)
-        top_hat_kernel = LIVE_LASER_LOCAL_TOPHAT_KERNEL
-        if top_hat_kernel % 2 == 0:
-            top_hat_kernel += 1
-        kernel = cv2.getStructuringElement(
-            cv2.MORPH_ELLIPSE,
-            (top_hat_kernel, top_hat_kernel),
-        )
-        top_hat = cv2.morphologyEx(gray, cv2.MORPH_TOPHAT, kernel)
-        local_mask = cv2.inRange(
-            top_hat,
-            LIVE_LASER_LOCAL_THRESHOLD,
-            255,
-        )
-        bright_mask = cv2.inRange(
-            gray,
-            LIVE_LASER_LOCAL_MIN_GRAY,
-            255,
-        )
-        local_mask = cv2.bitwise_and(local_mask, bright_mask)
-        local_blobs = _laser_blobs_from_mask(
-            local_mask,
-            x0,
-            y0,
-            "local",
-        )
-        local_spot, local_reason = _select_live_laser_spot(
-            local_blobs,
-            target["corners"],
-            previous_center,
-        )
-        if local_spot is not None:
-            return local_spot, "ok"
-        return None, "lab:{} local:{}".format(
-            lab_reason,
-            local_reason,
         )
     except Exception:
         return None, "opencv"
@@ -2389,8 +2323,6 @@ class LiveLaserSpotTracker(object):
 
     def __init__(self):
         self.last = None
-        self.anchor = None
-        self.anchor_misses = 0
         self.status = "wait"
 
     def _as_point(self, spot, target):
@@ -2411,18 +2343,12 @@ class LiveLaserSpotTracker(object):
         corners = target.get("corners") if target is not None else None
         if corners is None or len(corners) != 4:
             self.last = None
-            self.anchor = None
-            self.anchor_misses = 0
             self.status = "lost:roi"
             return None, self.status
 
         previous_center = None
-        anchor_spot = self.last if self.last is not None else self.anchor
-        if anchor_spot is not None:
-            previous_center = (
-                anchor_spot["cx"],
-                anchor_spot["cy"],
-            )
+        if self.last is not None:
+            previous_center = (self.last["cx"], self.last["cy"])
 
         measured, reason = _find_live_laser_spot(
             bgr,
@@ -2437,18 +2363,12 @@ class LiveLaserSpotTracker(object):
             reason = "target_jump"
 
         if measured is not None:
-            item = _smooth_live_laser_spot(anchor_spot, measured)
+            item = _smooth_live_laser_spot(self.last, measured)
             self.last = item
-            self.anchor = item
-            self.anchor_misses = 0
             self.status = "live:" + item.get("source", "unknown")
             return self._as_point(item, target), self.status
 
         self.last = None
-        self.anchor_misses += 1
-        if self.anchor_misses > LIVE_LASER_ANCHOR_HOLD_FRAMES:
-            self.anchor = None
-            self.anchor_misses = 0
         self.status = "lost:" + reason
         return None, self.status
 
