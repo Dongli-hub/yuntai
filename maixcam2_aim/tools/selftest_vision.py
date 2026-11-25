@@ -130,7 +130,8 @@ def _build_target_image():
     ], dtype=np.int32)
     cv2.fillConvexPoly(image, outer, (15, 15, 15))
     cv2.fillConvexPoly(image, inner, (235, 235, 235))
-    cv2.circle(image, (327, 249), 5, (255, 255, 255), -1)
+    cv2.circle(image, (327, 249), 5, (200, 170, 190), -1)
+    cv2.circle(image, (327, 249), 2, (255, 255, 255), -1)
     return image
 
 

@@ -23,7 +23,7 @@ from maix import app, camera, display, err, image, key, pinmap, sys, time, uart
 
 # 每次修改本文件时更新版本号，使启动日志能确认
 # 板端实际运行的版本。
-VISION_VERSION = "v0.2.4-maixcam2-opencv"
+VISION_VERSION = "v0.2.5-maixcam2-opencv"
 
 FRAME_WIDTH = 640
 FRAME_HEIGHT = 480
@@ -99,17 +99,20 @@ KEY_EXIT_LONG_PRESS_MS = 2000
 # 几何激光射线求交开关。关闭时只接受实时亮斑检测结果。
 GEOMETRY_LANDING_ENABLED = False
 
-# 靶纸高亮曝光白斑检测。阈值仍使用 CanMV/K230 的 L=0..100、
-# A/B=-128..127 标度，OpenCV 路径内部自动转换到 uint8 LAB。
+# MaixCAM2 renders the laser as a saturated white core surrounded by a
+# red/pink halo. Keep the K230 component-selection logic, but form the input
+# mask from both parts of the real spot.
 LIVE_LASER_SPOT_ENABLED = True
-LIVE_LASER_WHITE_THRESHOLD = (95, 100, -15, 15, -15, 15)
-LIVE_LASER_WHITE_MIN_PIXELS = 6
-LIVE_LASER_WHITE_MAX_PIXELS = 1500
-LIVE_LASER_WHITE_MIN_DENSITY = 0.45
-LIVE_LASER_WHITE_MAX_BOX_SIDE = 50
-LIVE_LASER_WHITE_MAX_AREA_FRACTION = 0.05
-LIVE_LASER_ASPECT_RATIO_MIN = 0.35
-LIVE_LASER_ASPECT_RATIO_MAX = 3.00
+LIVE_LASER_HALO_LAB_THRESHOLD = (155, 240, 137, 158, 103, 121)
+LIVE_LASER_CORE_WHITE_THRESHOLD = (95, 100, -15, 15, -15, 15)
+LIVE_LASER_CORE_HALO_KERNEL = 5
+LIVE_LASER_WHITE_MIN_PIXELS = 3
+LIVE_LASER_WHITE_MAX_PIXELS = 500
+LIVE_LASER_WHITE_MIN_DENSITY = 0.25
+LIVE_LASER_WHITE_MAX_BOX_SIDE = 30
+LIVE_LASER_WHITE_MAX_AREA_FRACTION = 0.02
+LIVE_LASER_ASPECT_RATIO_MIN = 0.20
+LIVE_LASER_ASPECT_RATIO_MAX = 5.00
 LIVE_LASER_ROI_MARGIN_PX = 4
 LIVE_LASER_TRACK_ROI_RADIUS_PX = 56
 LIVE_LASER_NEAR_TRACK_ROI_RADIUS_PX = 40
@@ -2260,26 +2263,49 @@ def _find_live_laser_spot(bgr, target, previous_center=None):
 
         lab = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2LAB)
         l_min, l_max, a_min, a_max, b_min, b_max = \
-            LIVE_LASER_WHITE_THRESHOLD
-        lower = np.array([
-            max(0, min(255, int(round(l_min * 255.0 / 100.0)))),
-            max(0, min(255, int(a_min) + 128)),
-            max(0, min(255, int(b_min) + 128)),
+            LIVE_LASER_HALO_LAB_THRESHOLD
+        halo_lower = np.array([
+            max(0, min(255, int(l_min))),
+            max(0, min(255, int(a_min))),
+            max(0, min(255, int(b_min))),
         ], dtype=np.uint8)
-        upper = np.array([
-            max(0, min(255, int(round(l_max * 255.0 / 100.0)))),
-            max(0, min(255, int(a_max) + 128)),
-            max(0, min(255, int(b_max) + 128)),
+        halo_upper = np.array([
+            max(0, min(255, int(l_max))),
+            max(0, min(255, int(a_max))),
+            max(0, min(255, int(b_max))),
         ], dtype=np.uint8)
-        lab_mask = cv2.inRange(lab, lower, upper)
-        lab_blobs = _laser_blobs_from_mask(
-            lab_mask,
+        halo_mask = cv2.inRange(lab, halo_lower, halo_upper)
+
+        core_l_min, core_l_max, core_a_min, core_a_max, \
+            core_b_min, core_b_max = LIVE_LASER_CORE_WHITE_THRESHOLD
+        core_lower = np.array([
+            max(0, min(255, int(round(core_l_min * 255.0 / 100.0)))),
+            max(0, min(255, int(core_a_min) + 128)),
+            max(0, min(255, int(core_b_min) + 128)),
+        ], dtype=np.uint8)
+        core_upper = np.array([
+            max(0, min(255, int(round(core_l_max * 255.0 / 100.0)))),
+            max(0, min(255, int(core_a_max) + 128)),
+            max(0, min(255, int(core_b_max) + 128)),
+        ], dtype=np.uint8)
+        core_mask = cv2.inRange(lab, core_lower, core_upper)
+        halo_kernel_size = LIVE_LASER_CORE_HALO_KERNEL
+        halo_kernel = cv2.getStructuringElement(
+            cv2.MORPH_ELLIPSE,
+            (halo_kernel_size, halo_kernel_size),
+        )
+        halo_neighborhood = cv2.dilate(halo_mask, halo_kernel)
+        near_halo_core = cv2.bitwise_and(core_mask, halo_neighborhood)
+        laser_mask = cv2.bitwise_or(halo_mask, near_halo_core)
+
+        laser_blobs = _laser_blobs_from_mask(
+            laser_mask,
             x0,
             y0,
-            "white",
+            "laser",
         )
         return _select_live_laser_spot(
-            lab_blobs,
+            laser_blobs,
             target["corners"],
             previous_center,
         )
