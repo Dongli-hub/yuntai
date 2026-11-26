@@ -84,11 +84,16 @@ CanMV 专有部分替换如下：
 
 ## 接线与串口
 
+当前生产链路为单向视觉传输。H723 只接收 MaixCAM2 的视觉帧，不再向
+视觉串口回发数据；H723 蓝牙调试使用独立的 UART10 通道。
+
 ```text
 MaixCAM2 UART1 TX A30 -> H723 USART1 RX PA10
-MaixCAM2 UART1 RX A31 <- H723 USART1 TX PA9
 MaixCAM2 GND          -> H723 GND
 ```
+
+`MaixCAM2 A31 <- H723 PA9` 在当前生产模式下不再需要连接。保留该方向
+仅用于 `bringup.py` 双向硬件自检或回退 `GL_VISION_TX_ENABLED=1`。
 
 ```text
 /dev/ttyS1
@@ -113,7 +118,8 @@ MaixCAM2 的摄像头和安装位置与 K230 不同，因此目前嵌入的
 ## 运行
 
 1. 用 MaixVision 打开桌面的 `maixcam2_aim/main.py`。
-2. 屏幕会显示目标框、靶心、激光点、状态、FPS 和候选数。
+2. 屏幕会显示目标框、靶心、激光点、状态、FPS 和候选数。相机帧和
+   显示输出均使用独立复制，不使用跨越帧生命的零拷贝缓冲区。
 3. 短按 C2 Func/Boot 键保存无叠加 BGR 原图：
 
 ```text

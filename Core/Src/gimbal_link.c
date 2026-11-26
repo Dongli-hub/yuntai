@@ -56,6 +56,13 @@
  *   两个端子各司其职，互不影响。 */
 #define GL_LINK_UART_SEL     0
 
+/* 当前系统由 MaixCAM2 单向发送视觉帧到 H723。H723 不向视觉串口回发
+ * ACK、周期遥测、调试文本或初始化 banner。蓝牙 UART10 调试输出由
+ * debug_uart10_send() 独立维护，不受本开关影响。
+ *
+ * 改为 1 可恢复原双向链路，用于回退 K230 协议或排查链路。 */
+#define GL_VISION_TX_ENABLED 0u
+
 #if (GL_LINK_UART_SEL == 1)
 #define GL_TX_HUART          huart7
 #define GL_RX_HUART          huart7
@@ -123,7 +130,9 @@ static uint8_t           s_tx_buf[GL_TX_BUF_SIZE];
 static volatile uint16_t s_tx_head;
 static volatile uint16_t s_tx_tail;
 static volatile uint16_t s_tx_busy_len;
+#if (GL_VISION_TX_ENABLED != 0u)
 static uint32_t          s_tx_busy_ms;
+#endif
 static volatile uint32_t s_tx_drop;
 
 static gp_parser_t       s_parser;
@@ -136,7 +145,9 @@ static uint32_t          s_last_log_ms;
 static uint8_t           s_alive;
 static uint8_t           s_zero_req;
 static uint8_t           s_have_telem;
+#if (GL_VISION_TX_ENABLED != 0u)
 static uint8_t           s_seq;
+#endif
 static uint8_t           s_ready;
 static uint32_t          s_last_hb_ack_ms;
 static uint32_t          s_log_dropped;
@@ -151,6 +162,7 @@ static uint8_t           s_text_len;
 
 /* ========================== TX 环形缓冲 ========================== */
 
+#if (GL_VISION_TX_ENABLED != 0u)
 static uint16_t gl_tx_free(void)
 {
     uint16_t used;
@@ -185,10 +197,14 @@ static void gl_tx_put(const uint8_t *data, uint16_t len)
         }
     }
 }
+#endif
 
 /* 把待发数据尽量交给硬件（中断方式），在主循环里调用 */
 static void gl_tx_pump(void)
 {
+#if (GL_VISION_TX_ENABLED == 0u)
+    return;
+#else
     uint16_t n;
     if (!s_ready)
     {
@@ -237,6 +253,7 @@ static void gl_tx_pump(void)
         s_tx_busy_len = n;
         s_tx_busy_ms  = HAL_GetTick();
     }
+#endif
 }
 
 /* HAL 发送完成回调（中断上下文）：推进 tail */
@@ -285,16 +302,27 @@ void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
 
 static void gl_send(uint8_t msg_id, const uint8_t *payload, uint8_t len)
 {
+#if (GL_VISION_TX_ENABLED == 0u)
+    (void)msg_id;
+    (void)payload;
+    (void)len;
+    return;
+#else
     uint8_t frame[GP_HEAD_LEN + GP_MAX_PAYLOAD + GP_CRC_LEN];
     uint16_t n = gp_build(msg_id, s_seq++, payload, len, frame, (uint16_t)sizeof(frame));
     if (n != 0u)
     {
         gl_tx_put(frame, n);
     }
+#endif
 }
 
 void gimbal_link_log(const char *text)
 {
+#if (GL_VISION_TX_ENABLED == 0u)
+    (void)text;
+    return;
+#else
     uint32_t now = HAL_GetTick();
     size_t   len;
 
@@ -316,6 +344,7 @@ void gimbal_link_log(const char *text)
         len = 60u;
     }
     gl_send(GP_MSG_TEXT, (const uint8_t *)text, (uint8_t)len);
+#endif
 }
 
 void gimbal_link_log_force(const char *text)
@@ -962,7 +991,9 @@ void gimbal_link_init(void)
     s_alive = 0u;
     s_zero_req = 0u;
     s_have_telem = 0u;
+#if (GL_VISION_TX_ENABLED != 0u)
     s_seq = 0u;
+#endif
     s_log_dropped = 0u;
     s_last_hb_ack_ms = 0u;
     s_rx_bytes = 0u;
@@ -994,13 +1025,13 @@ void gimbal_link_init(void)
      *   看到字  = 物理链路 + UART7 都好，只是帧解析的问题
      *   没看到  = H723 没在跑，或者线/引脚不对
      */
-    {
-        static const char banner[] =
-            "\r\nYUNTAI LINK BANNER 115200 8N1\r\n";
-        HAL_UART_Transmit(&GL_TX_HUART, (uint8_t *)banner,
-                          (uint16_t)(sizeof(banner) - 1u), 50u);
-        gimbal_link_log("[LINK] " GL_LINK_NAME " ready");
-    }
+#if (GL_VISION_TX_ENABLED != 0u)
+    static const char banner[] =
+        "\r\nYUNTAI LINK BANNER 115200 8N1\r\n";
+    HAL_UART_Transmit(&GL_TX_HUART, (uint8_t *)banner,
+                      (uint16_t)(sizeof(banner) - 1u), 50u);
+    gimbal_link_log("[LINK] " GL_LINK_NAME " ready");
+#endif
 
     /* 打开链路串口的接收中断（接收只做"存字节"这一件事） */
     /* 接收串口：清标志 + 打开 RXNE 中断 + 开 NVIC */
@@ -1009,9 +1040,11 @@ void gimbal_link_init(void)
     __HAL_UART_ENABLE_IT(&GL_RX_HUART, UART_IT_RXNE);
     HAL_NVIC_SetPriority(GL_RX_IRQn, 6u, 0u);
     HAL_NVIC_EnableIRQ(GL_RX_IRQn);
-    /* 发送串口：HAL_UART_Transmit_IT 需要它自己的中断入口 */
+    /* 单向接收模式下不启用 TX 中断；蓝牙 UART10 仍由独立调试通道使用。 */
+#if (GL_VISION_TX_ENABLED != 0u)
     HAL_NVIC_SetPriority(GL_TX_IRQn, 6u, 0u);
     HAL_NVIC_EnableIRQ(GL_TX_IRQn);
+#endif
     s_ready = 1u;
 }
 

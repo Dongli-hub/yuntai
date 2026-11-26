@@ -23,7 +23,7 @@ from maix import app, camera, display, err, image, key, pinmap, sys, time, uart
 
 # 每次修改本文件时更新版本号，使启动日志能确认
 # 板端实际运行的版本。
-VISION_VERSION = "v0.2.5-maixcam2-opencv"
+VISION_VERSION = "v0.2.6-maixcam2-opencv"
 
 FRAME_WIDTH = 640
 FRAME_HEIGHT = 480
@@ -3836,7 +3836,10 @@ def maixcam2_main():
                 print("camera read failed:", exc)
                 time.sleep_ms(5)
                 continue
-            bgr = image.image2cv(frame, ensure_bgr=False, copy=False)
+            # 不使用 MaixPy 零拷贝视图。目标帧会继续参与检测、位姿、
+            # 激光、叠加和异步显示；copy=True 让 NumPy 数组持有独立内存，
+            # 避免相机下一帧回收底层缓冲后仍被 OpenCV/显示链路访问。
+            bgr = image.image2cv(frame, ensure_bgr=False, copy=True)
             gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
 
             if frame_count % PROFILE_EVERY_N_FRAMES == 0:
@@ -4140,7 +4143,9 @@ def maixcam2_main():
                     image.cv2image(
                         display_bgr,
                         bgr=True,
-                        copy=False,
+                        # Display 是异步消费者；复制后其底层内存不依赖
+                        # 下一轮循环的局部数组或 MaixPy 帧缓存生命周期。
+                        copy=True,
                     )
                 )
 
