@@ -521,6 +521,7 @@ static uint32_t    g_last_ctrl_ms;
 static uint32_t    g_ctrl_period_ms = CONTROL_PERIOD_DEFAULT_MS; /* 在线可改 0x1C */
 static uint32_t    g_last_dbg_ms;
 static uint32_t    g_last_uart10_log_ms;
+static uint32_t    g_last_uart10_health_ms;
 static uint8_t     g_uart10_boot_logged;
 static uint32_t    g_vis_fps_win_ms;
 static uint32_t    g_vis_fps_frames;
@@ -1234,6 +1235,9 @@ static uint8_t enc_fresh(const EncFb_t *e, uint32_t now, uint32_t timeout_ms)
 #define REF_VEH_RANGE_MIN_M             0.15f
 #define REF_VEH_RANGE_MAX_AGE_MS        1000u
 #define REF_VEH_PITCH_H_M              (-0.182f)
+#define REF_YAW_RATE_LEAD_S              0.04f
+#define REF_YAW_RATE_LEAD_FILTER_S       0.05f
+#define REF_YAW_RATE_LEAD_MAX_DPS         8.0f
 /* 2026-11-14 静态标定：摄像头光轴与车头前向对齐，
  * Yaw 电机机械角中位数 -269.31°，取 -269.30°。 */
 #define REF_YAW_CHASSIS_FORWARD_OFFSET_DEG (-269.30f)
@@ -1343,9 +1347,19 @@ static float g_dbg_yaw_rate_feedback_rpm;
 static float g_dbg_yaw_gz_ff_rpm;
 static float g_dbg_yaw_gz_ff_scale = 1.0f;
 static float g_dbg_yaw_ab_residual_ff_rpm;
+static float g_dbg_pitch_pid_out_rpm;
+static float g_dbg_pitch_p_rpm;
+static float g_dbg_pitch_i_rpm;
+static float g_dbg_pitch_d_rpm;
+static float g_dbg_pitch_rate_ff_rpm;
+static float g_dbg_pitch_gyro_damping_rpm;
 static float g_ref_yaw_speed_mps;
 static float g_ref_yaw_accel_mps2;
 static float g_ref_yaw_target_range_m = 0.75f;
+static float g_ref_yaw_rate_lead_dps;
+static float g_ref_yaw_rate_lead_prev_dps;
+static float g_ref_yaw_rate_lead_derivative_dps2;
+static uint32_t g_ref_yaw_rate_lead_ms;
 static float g_vehicle_yaw_cum_deg;
 static float g_ref_vehicle_pitch_rate_dps;
 static float g_vehicle_pitch_cum_deg;
@@ -2500,7 +2514,7 @@ static float ref_yaw_chassis_speed_feedforward(uint32_t now, uint8_t allow,
     ChassisLinkState_t chassis;
     float target_range_m;
     float target_age_ms;
-    float speed_lead_mps;
+    float speed_lead_comp_mps;
     float speed_used_mps;
     float motor_yaw_deg;
     float phi_deg;
@@ -2519,13 +2533,17 @@ static float ref_yaw_chassis_speed_feedforward(uint32_t now, uint8_t allow,
         return 0.0f;
     }
 
-    speed_lead_mps = g_ref_yaw_speed_mps +
-        REF_VEH_SPEED_LEAD_S * g_ref_yaw_accel_mps2;
-    speed_lead_mps = clampf(
-        speed_lead_mps,
+    /*
+     * Match the reference controller: clamp only the acceleration-lead
+     * contribution, not the measured chassis speed. Clamping the sum to
+     * +/-0.20 m/s made the straight-line 0.29 m/s speed use only about 69%
+     * of the real speed in the translation feedforward.
+     */
+    speed_lead_comp_mps = clampf(
+        REF_VEH_SPEED_LEAD_S * g_ref_yaw_accel_mps2,
         -REF_VEH_SPEED_LEAD_MAX_MPS,
         REF_VEH_SPEED_LEAD_MAX_MPS);
-    speed_used_mps = speed_lead_mps;
+    speed_used_mps = g_ref_yaw_speed_mps + speed_lead_comp_mps;
     motor_yaw_deg = g_yaw_fb.seen
         ? g_yaw_fb.cont
         : 0.0f;
@@ -2596,6 +2614,58 @@ static float ref_yaw_chassis_gz_feedforward(uint32_t now, float *lead_dps)
             REF_YAW_GZ_LEAD_MAX_DPS);
     }
     return gz_dps;
+}
+
+static void ref_yaw_apply_target_rate_lead(uint32_t now, uint8_t active)
+{
+    float base_rate_dps = g_ref_yaw_target_rate_dps;
+    float dt;
+    float raw_derivative_dps2;
+    float filter_alpha;
+
+    if (active == 0u)
+    {
+        g_ref_yaw_rate_lead_dps = 0.0f;
+        g_ref_yaw_rate_lead_prev_dps = base_rate_dps;
+        g_ref_yaw_rate_lead_derivative_dps2 = 0.0f;
+        g_ref_yaw_rate_lead_ms = now;
+        return;
+    }
+
+    if (g_ref_yaw_rate_lead_ms == 0u)
+    {
+        g_ref_yaw_rate_lead_prev_dps = base_rate_dps;
+        g_ref_yaw_rate_lead_ms = now;
+        return;
+    }
+
+    dt = (float)(now - g_ref_yaw_rate_lead_ms) * 0.001f;
+    g_ref_yaw_rate_lead_ms = now;
+    if ((dt <= 0.0f) || (dt > 0.010f))
+    {
+        g_ref_yaw_rate_lead_prev_dps = base_rate_dps;
+        g_ref_yaw_rate_lead_derivative_dps2 = 0.0f;
+        g_ref_yaw_rate_lead_dps = 0.0f;
+        return;
+    }
+
+    raw_derivative_dps2 = (base_rate_dps -
+                           g_ref_yaw_rate_lead_prev_dps) / dt;
+    raw_derivative_dps2 = clampf(
+        raw_derivative_dps2, -200.0f, 200.0f);
+    filter_alpha = clampf(
+        dt / (REF_YAW_RATE_LEAD_FILTER_S + dt), 0.0f, 1.0f);
+    g_ref_yaw_rate_lead_derivative_dps2 +=
+        filter_alpha * (raw_derivative_dps2 -
+                        g_ref_yaw_rate_lead_derivative_dps2);
+    g_ref_yaw_rate_lead_dps = clampf(
+        REF_YAW_RATE_LEAD_S *
+            g_ref_yaw_rate_lead_derivative_dps2,
+        -REF_YAW_RATE_LEAD_MAX_DPS,
+        REF_YAW_RATE_LEAD_MAX_DPS);
+    g_ref_yaw_target_rate_dps =
+        base_rate_dps + g_ref_yaw_rate_lead_dps;
+    g_ref_yaw_rate_lead_prev_dps = base_rate_dps;
 }
 
 #if 0
@@ -3873,6 +3943,13 @@ static void yuntai_reference_speed_control(uint32_t now)
     const float dt = (float)g_ctrl_period_ms / 1000.0f;
     const float rad2deg = 57.29578f;
 
+    g_dbg_pitch_pid_out_rpm = 0.0f;
+    g_dbg_pitch_p_rpm = 0.0f;
+    g_dbg_pitch_i_rpm = 0.0f;
+    g_dbg_pitch_d_rpm = 0.0f;
+    g_dbg_pitch_rate_ff_rpm = 0.0f;
+    g_dbg_pitch_gyro_damping_rpm = 0.0f;
+
     gyro_bias_track();
 
     if (mode != g_prev_mode)
@@ -3933,6 +4010,19 @@ static void yuntai_reference_speed_control(uint32_t now)
     }
     vis_history_push(now);
     reference_vision_update(cmd, mode, now);
+    {
+        ChassisLinkState_t lead_chassis;
+        uint8_t lead_active;
+
+        chassis_link_snapshot(now, &lead_chassis);
+        lead_active = (uint8_t)(
+            (mode == GP_MODE_AIM) &&
+            (g_ref_target_valid != 0u) &&
+            (lead_chassis.control_valid != 0u) &&
+            (lead_chassis.phase == REF_CHASSIS_PHASE_TRACK)
+        );
+        ref_yaw_apply_target_rate_lead(now, lead_active);
+    }
 
     if (mode == GP_MODE_ESTOP)
     {
@@ -4125,6 +4215,14 @@ static void yuntai_reference_speed_control(uint32_t now)
                 g_pitch_cmd_rpm,
                 -g_pitch_out_rpm, g_pitch_out_rpm);
 
+            g_dbg_pitch_pid_out_rpm = g_pitch_pid.out;
+            g_dbg_pitch_p_rpm = pitch_p_rpm;
+            g_dbg_pitch_i_rpm = pitch_i_rpm;
+            g_dbg_pitch_d_rpm = pitch_d_rpm;
+            g_dbg_pitch_rate_ff_rpm =
+                pitch_rate_dps * REF_DEG_S_TO_RPM;
+            g_dbg_pitch_gyro_damping_rpm = gyro_damping_rpm;
+
             g_ref_pitch_error_deg =
                 target_motor_deg - g_pitch_fb.cont;
             g_vis_pitch_error_deg = g_ref_pitch_error_deg;
@@ -4157,17 +4255,16 @@ static void uart10_append_float(char *buf, size_t cap, size_t *pos,
     }
 }
 
-/* USART10 -> 蓝牙：20Hz 精简调参 CSV。
- * 保留原始像素坐标、视觉误差/PID、姿态和电机响应；复位/故障只在开机单独一行。 */
+/* USART10 -> 蓝牙：20Hz 调参核心 CSV + 5s 健康摘要。 */
 static void yuntai_uart10_debug(uint32_t now)
 {
     const GimbalCmd_t *cmd = gimbal_link_cmd();
     ChassisLinkState_t chassis;
-    char line[384];
+    char line[512];
     size_t pos = 0u;
     uint32_t vis_age;
-    float yaw_rel_deg;
-    float pitch_iq_disabled = 0.0f; /* 速度模式下不存在固件力矩指令 */
+    uint32_t chassis_frame_age_ms;
+    float phi_deg;
     int n;
 
     if (g_uart10_boot_logged == 0u)
@@ -4222,189 +4319,154 @@ static void yuntai_uart10_debug(uint32_t now)
     }
 
     vis_age = (uint32_t)vis_total_age_ms(cmd, now);
-    yaw_rel_deg = angle_diff_rad(imuAngle[0], g_yaw_lock_rad) * 57.29578f;
     chassis_link_snapshot(now, &chassis);
+    chassis_frame_age_ms = (chassis.last_rx_ms != 0u)
+        ? (now - chassis.last_rx_ms) : 9999u;
+    phi_deg = vis_wrap_pm180_deg(
+        (g_yaw_fb.seen ? g_yaw_fb.cont : 0.0f) -
+        REF_YAW_CHASSIS_FORWARD_OFFSET_DEG
+    );
 
-    n = snprintf(line, sizeof(line),
-                 "%lu,%u,%u,%u,%lu,%u,%u,%u,%u,%u",
-                 (unsigned long)now, (unsigned)cmd->mode,
-                 (unsigned)cmd->aim_valid,
-                 (unsigned)(cmd->vis_direct_angle ? 1u :
-                            (cmd->vis_direct_error ? 2u : 0u)),
-                 (unsigned long)vis_age,
-                 (unsigned)cmd->vision_seq, (unsigned)cmd->px_ut,
-                 (unsigned)cmd->px_vt, (unsigned)cmd->px_us,
-                 (unsigned)cmd->px_vs);
-    if (n <= 0)
+    if ((now - g_last_uart10_health_ms) >= 5000u)
     {
-        return;
+        n = snprintf(
+            line, sizeof(line),
+            "H,%lu,%lu,%u,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%u,%u,%u",
+            (unsigned long)now,
+            (unsigned long)g_fault,
+            (unsigned)chassis.control_valid,
+            (unsigned long)chassis.good_frames,
+            (unsigned long)chassis.bad_frames,
+            (unsigned long)chassis.sequence,
+            (unsigned long)chassis.raw_bytes,
+            (unsigned long)chassis.version_errors,
+            (unsigned long)gimbal_link_raw_byte_count(),
+            (unsigned long)gimbal_link_ascii_line_count(),
+            (unsigned long)gimbal_link_ascii_checksum_error_count(),
+            (unsigned)chassis.distance_zone,
+            (unsigned)chassis.corner_count,
+            (unsigned)g_ref_route_corner_count
+        );
+        if (n > 0)
+        {
+            pos = (size_t)n;
+            uart10_append_float(
+                line, sizeof(line), &pos,
+                (float)cmd->vis_pose_range_ms_x10 * 0.1f, 1
+            );
+            uart10_append_float(
+                line, sizeof(line), &pos,
+                (float)cmd->vis_reprojection_x100 / 100.0f, 1
+            );
+            n = snprintf(line + pos, sizeof(line) - pos, ",%u",
+                         (unsigned)cmd->vis_pose_refined);
+            if (n > 0) pos += (size_t)n;
+            uart10_append_float(
+                line, sizeof(line), &pos,
+                (float)cmd->vis_target_w_x100 / 100.0f, 1
+            );
+            uart10_append_float(
+                line, sizeof(line), &pos,
+                (float)cmd->vis_target_h_x100 / 100.0f, 1
+            );
+            n = snprintf(
+                line + pos, sizeof(line) - pos,
+                ",%u,%u,%lu,%lu\r\n",
+                (unsigned)cmd->vis_target_layer,
+                (unsigned)cmd->vis_distance_source,
+                (unsigned long)chassis_frame_age_ms,
+                (unsigned long)chassis.sample_age_relative_ms
+            );
+            if (n > 0) pos += (size_t)n;
+        }
+        if ((n > 0) && debug_uart10_send(line))
+        {
+            g_last_uart10_health_ms = now;
+            return;
+        }
     }
+
+    n = snprintf(
+        line, sizeof(line),
+        "%lu,%u,%u,%lu,%u,%u,%u,%u,%u",
+        (unsigned long)now,
+        (unsigned)cmd->mode,
+        (unsigned)cmd->aim_valid,
+        (unsigned long)vis_age,
+        (unsigned)cmd->vision_seq,
+        (unsigned)cmd->px_ut,
+        (unsigned)cmd->px_vt,
+        (unsigned)cmd->px_us,
+        (unsigned)cmd->px_vs
+    );
+    if (n <= 0) return;
     pos = (size_t)n;
 
     uart10_append_float(line, sizeof(line), &pos, cmd->vis_distance_m, 2);
     uart10_append_float(line, sizeof(line), &pos, g_vis_yaw_error_deg, 2);
     uart10_append_float(line, sizeof(line), &pos, g_vis_pitch_error_deg, 2);
     uart10_append_float(line, sizeof(line), &pos, g_vis_yaw_rate_dps, 1);
-    uart10_append_float(line, sizeof(line), &pos, g_vis_pitch_rate_dps, 1);
-    uart10_append_float(line, sizeof(line), &pos, g_vis_yaw_angle_deg, 2);
-    uart10_append_float(line, sizeof(line), &pos, g_vis_pitch_angle_deg, 2);
-    uart10_append_float(line, sizeof(line), &pos,
-                        g_vis_pid_yaw.integral_angle_deg, 2);
-    uart10_append_float(line, sizeof(line), &pos,
-                        g_vis_pid_pitch.integral_angle_deg, 2);
-    uart10_append_float(line, sizeof(line), &pos, yaw_rel_deg, 2);
-    uart10_append_float(line, sizeof(line), &pos, gyro_c[2] * 57.29578f, 2);
-    uart10_append_float(line, sizeof(line), &pos, g_yaw_cmd_rpm, 1);
-    uart10_append_float(line, sizeof(line), &pos, g_rate_iq_ma, 0);
-    uart10_append_float(line, sizeof(line), &pos,
-                        g_yaw_base_rate * 57.29578f, 2);
-    uart10_append_float(line, sizeof(line), &pos,
-                        g_pitch_fb.seen ? g_pitch_fb.cont : 0.0f, 2);
-    uart10_append_float(line, sizeof(line), &pos, g_pitch_tgt_deg, 2);
-    uart10_append_float(line, sizeof(line), &pos, g_pitch_cmd_rpm, 1);
-    uart10_append_float(line, sizeof(line), &pos, pitch_iq_disabled, 0);
-    uart10_append_float(line, sizeof(line), &pos, g_vis_fps, 1);
-    n = snprintf(line + pos, sizeof(line) - pos,
-                 ",%lu,%u", (unsigned long)g_fault,
-                 (unsigned)cmd->vis_geometry_state);
-    if (n > 0)
-    {
-        pos += (size_t)n;
-    }
-    uart10_append_float(line, sizeof(line), &pos,
-                        (float)cmd->vis_reprojection_x100 / 100.0f, 2);
-    n = snprintf(line + pos, sizeof(line) - pos, ",%u",
-                 (unsigned)cmd->vis_pose_refined);
-    if (n > 0)
-    {
-        pos += (size_t)n;
-    }
-    uart10_append_float(line, sizeof(line), &pos,
-                        (float)cmd->vis_target_w_x100 / 100.0f, 1);
-    uart10_append_float(line, sizeof(line), &pos,
-                        (float)cmd->vis_target_h_x100 / 100.0f, 1);
-    n = snprintf(line + pos, sizeof(line) - pos, ",%u,",
-                 (unsigned)cmd->vis_target_layer);
-    if (n > 0)
-    {
-        pos += (size_t)n;
-    }
-
-    /*
-     * Appended fields keep the old CSV prefix stable while making the newly
-     * restored chassis feedforward observable over Bluetooth.
-     */
-    n = snprintf(line + pos, sizeof(line) - pos,
-                 "%u,%d,%d,%d,%u,%u,%u,%u",
-                 (unsigned)chassis.control_valid,
-                 (int)chassis.phase, (int)chassis.speed_mm_s,
-                 (int)chassis.yaw_rate_dps_x10,
-                 (unsigned)chassis.good_frames,
-                 (unsigned)chassis.bad_frames,
-                 (unsigned)chassis.sequence,
-                 (unsigned)g_ref_route_corner_count);
-    if (n > 0)
-    {
-        pos += (size_t)n;
-    }
-    uart10_append_float(line, sizeof(line), &pos,
-                        g_ref_yaw_speed_mps, 3);
-    uart10_append_float(line, sizeof(line), &pos,
-                        g_ref_yaw_geometry_rate_dps, 2);
-    uart10_append_float(line, sizeof(line), &pos,
-                        g_ref_yaw_chassis_gz_dps, 2);
-    uart10_append_float(line, sizeof(line), &pos,
-                        g_ref_yaw_chassis_lead_dps, 2);
-    uart10_append_float(line, sizeof(line), &pos,
-                        g_ref_yaw_target_range_m, 2);
-    uart10_append_float(line, sizeof(line), &pos,
-                        g_vehicle_yaw_cum_deg, 2);
-    n = snprintf(line + pos, sizeof(line) - pos, ",%lu,%lu",
-                 (unsigned long)chassis.raw_bytes,
-                 (unsigned long)chassis.version_errors);
-    if (n > 0)
-    {
-        pos += (size_t)n;
-    }
-    n = snprintf(line + pos, sizeof(line) - pos, ",%lu,%lu,%lu",
-                 (unsigned long)gimbal_link_raw_byte_count(),
-                 (unsigned long)gimbal_link_ascii_line_count(),
-                 (unsigned long)gimbal_link_ascii_checksum_error_count());
-    if (n > 0)
-    {
-        pos += (size_t)n;
-    }
-    n = snprintf(line + pos, sizeof(line) - pos, ",%u,%u,%u,%u,%u",
-                 (unsigned)chassis.distance_zone,
-                 (unsigned)chassis.corner_count,
-                 0u, 0u, 0u);
-    if (n > 0)
-    {
-        pos += (size_t)n;
-    }
-    uart10_append_float(line, sizeof(line), &pos,
-                        (float)cmd->vis_pose_range_ms_x10 * 0.1f, 1);
-    n = snprintf(line + pos, sizeof(line) - pos, ",%u",
-                 (unsigned)cmd->vis_distance_source);
-    if (n > 0)
-    {
-        pos += (size_t)n;
-    }
-    uart10_append_float(line, sizeof(line), &pos,
-                        g_ref_yaw_target_rate_dps, 2);
-    uart10_append_float(line, sizeof(line), &pos,
-                        cmd->target_vx_px_s, 1);
-    n = snprintf(line + pos, sizeof(line) - pos, ",%lu",
-                 (unsigned long)((chassis.last_rx_ms != 0u)
-                     ? (now - chassis.last_rx_ms) : 9999u));
-    if (n > 0)
-    {
-        pos += (size_t)n;
-    }
-    uart10_append_float(line, sizeof(line), &pos,
-                        g_ref_yaw_residual_ff_dps, 2);
-    n = snprintf(line + pos, sizeof(line) - pos, ",%lu,%ld,%lu",
-                 (unsigned long)chassis.sample_ms,
-                 (long)chassis.sample_age_raw_ms,
-                 (unsigned long)chassis.sample_age_relative_ms);
-    if (n > 0)
-    {
-        pos += (size_t)n;
-    }
-    n = snprintf(line + pos, sizeof(line) - pos, ",%u",
-                 (unsigned)cmd->vis_lost_reason);
-    if (n > 0)
-    {
-        pos += (size_t)n;
-    }
-    uart10_append_float(line, sizeof(line), &pos,
-                        g_yaw_fb.seen ? g_yaw_fb.cont : 0.0f, 2);
-    uart10_append_float(line, sizeof(line), &pos,
-                        vis_wrap_pm180_deg(
-                            (g_yaw_fb.seen ? g_yaw_fb.cont : 0.0f) -
-                            REF_YAW_CHASSIS_FORWARD_OFFSET_DEG), 2);
-    n = snprintf(line + pos, sizeof(line) - pos, ",%d",
-                 (int)chassis.turn_dir);
-    if (n > 0)
-    {
-        pos += (size_t)n;
-    }
     uart10_append_float(line, sizeof(line), &pos,
                         g_dbg_yaw_ab_rate_dps, 2);
     uart10_append_float(line, sizeof(line), &pos,
-                        g_dbg_yaw_ab_target_deg, 2);
-    uart10_append_float(line, sizeof(line), &pos,
-                        g_dbg_yaw_recovery_rate_dps, 2);
-    uart10_append_float(line, sizeof(line), &pos,
-                        g_dbg_yaw_position_rpm, 2);
+                        g_ref_yaw_target_rate_dps, 2);
+    uart10_append_float(line, sizeof(line), &pos, gyro_c[2] * 57.29578f, 2);
+    uart10_append_float(line, sizeof(line), &pos, g_yaw_cmd_rpm, 1);
     uart10_append_float(line, sizeof(line), &pos,
                         g_dbg_yaw_rate_feedback_rpm, 2);
     uart10_append_float(line, sizeof(line), &pos,
-                        g_dbg_yaw_gz_ff_rpm, 2);
+                        g_ref_yaw_integral_dps, 2);
+    uart10_append_float(line, sizeof(line), &pos, g_vis_fps, 1);
+    n = snprintf(line + pos, sizeof(line) - pos,
+                 ",%u,%u,%lu,%u,%d,%d",
+                 (unsigned)cmd->vis_geometry_state,
+                 (unsigned)cmd->vis_lost_reason,
+                 (unsigned long)g_fault,
+                 (unsigned)chassis.control_valid,
+                 (int)chassis.phase,
+                 (int)chassis.speed_mm_s);
+    if (n > 0)
+    {
+        pos += (size_t)n;
+    }
     uart10_append_float(line, sizeof(line), &pos,
-                        g_dbg_yaw_ab_residual_ff_rpm, 2);
+                        (float)chassis.yaw_rate_dps_x10 * 0.1f, 2);
     uart10_append_float(line, sizeof(line), &pos,
-                        g_dbg_yaw_gz_ff_scale, 2);
+                        g_ref_yaw_geometry_rate_dps, 2);
+    uart10_append_float(line, sizeof(line), &pos,
+                        g_ref_yaw_chassis_lead_dps, 2);
+    n = snprintf(line + pos, sizeof(line) - pos, ",%lu",
+                 (unsigned long)chassis_frame_age_ms);
+    if (n > 0) pos += (size_t)n;
+    uart10_append_float(line, sizeof(line), &pos, phi_deg, 2);
+    uart10_append_float(line, sizeof(line), &pos,
+                        cmd->target_vx_px_s, 1);
+    n = snprintf(line + pos, sizeof(line) - pos, ",%d",
+                 (int)chassis.turn_dir);
+    if (n > 0) pos += (size_t)n;
+    uart10_append_float(line, sizeof(line), &pos, g_pitch_cmd_rpm, 1);
+    uart10_append_float(
+        line, sizeof(line), &pos, g_dbg_pitch_pid_out_rpm, 1
+    );
+    uart10_append_float(line, sizeof(line), &pos, g_dbg_pitch_p_rpm, 2);
+    uart10_append_float(line, sizeof(line), &pos, g_dbg_pitch_i_rpm, 2);
+    uart10_append_float(line, sizeof(line), &pos, g_dbg_pitch_d_rpm, 2);
+    uart10_append_float(line, sizeof(line), &pos, g_dbg_pitch_rate_ff_rpm, 2);
+    uart10_append_float(
+        line, sizeof(line), &pos, g_ref_pitch_target_rate_dps, 2
+    );
+    uart10_append_float(
+        line, sizeof(line), &pos, g_ref_vehicle_pitch_rate_dps, 2
+    );
+    uart10_append_float(
+        line, sizeof(line), &pos, gyro_c[1] * 57.29578f, 2
+    );
+    uart10_append_float(
+        line, sizeof(line), &pos, g_dbg_pitch_gyro_damping_rpm, 2
+    );
+    uart10_append_float(line, sizeof(line), &pos, g_pitch_tgt_deg, 2);
+    uart10_append_float(line, sizeof(line), &pos, g_pitch_pos_deg, 2);
+    uart10_append_float(line, sizeof(line), &pos, g_pitch_fb.spd, 1);
     n = snprintf(line + pos, sizeof(line) - pos, "\r\n");
     if (n > 0)
     {

@@ -10,6 +10,7 @@ import math
 import os
 import json
 import threading
+from datetime import datetime
 
 import cv2
 import numpy as np
@@ -23,7 +24,7 @@ from maix import app, camera, display, err, image, key, pinmap, sys, time, uart
 
 # 每次修改本文件时更新版本号，使启动日志能确认
 # 板端实际运行的版本。
-VISION_VERSION = "v0.2.6-maixcam2-opencv"
+VISION_VERSION = "v0.4.17-maixcam2-opencv"
 
 FRAME_WIDTH = 640
 FRAME_HEIGHT = 480
@@ -63,6 +64,19 @@ TEST_UART_ENABLED = False
 # 生产联调期间按板载用户键保存一张无叠加 RGB 原图。
 PRODUCTION_SNAPSHOT_ENABLED = True
 PRODUCTION_SNAPSHOT_ROOT = "/root/maixcam2_aim/snapshots"
+SNAPSHOT_NOTICE_MS = 1500
+ROUTE_DIAGNOSTICS_ENABLED = False
+ROUTE_DIAGNOSTICS_ROOT = "/root/maixcam2_aim/route_diagnostics"
+ROUTE_DIAGNOSTICS_COOLDOWN_MS = 2000
+ROUTE_DIAGNOSTICS_RECT_MISS_FRAMES = 1
+WHITE_REGION_FALLBACK_ENABLED = True
+TRACKER_DETECTION_MODES = (
+    "search",
+    "confirm",
+    "track",
+    "recapture_roi",
+    "recapture_full",
+)
 
 DISPLAY_WIDTH = 640
 DISPLAY_HEIGHT = 480
@@ -81,7 +95,7 @@ HIGH_RES_SEARCH_ENABLED = False
 HIGH_RES_SEARCH_EVERY_N_FRAMES = 3
 
 # 首版联调打开预览。确认识别与方向后，正式测性能时可整体关闭。
-DISPLAY_ENABLED = True
+DISPLAY_ENABLED = False
 DISPLAY_DRAW_RAW_RECTANGLES = False
 DISPLAY_DRAW_FINAL_TARGET = True
 DISPLAY_DRAW_LASER_PREDICTION = True
@@ -99,28 +113,35 @@ KEY_EXIT_LONG_PRESS_MS = 2000
 # 几何激光射线求交开关。关闭时只接受实时亮斑检测结果。
 GEOMETRY_LANDING_ENABLED = False
 
-# MaixCAM2 renders the laser as a saturated white core surrounded by a
-# red/pink halo. Keep the K230 component-selection logic, but form the input
-# mask from both parts of the real spot.
+# MaixCAM2 renders the laser as either a saturated white core or a small pink
+# cluster. Build one distance-independent mask and one clustering path. When a
+# cluster contains white-core pixels use their brightness centroid; otherwise
+# use the pink-cluster centroid. Thresholds and filtering stay identical at
+# every distance.
 LIVE_LASER_SPOT_ENABLED = True
-LIVE_LASER_HALO_LAB_THRESHOLD = (155, 240, 137, 158, 103, 121)
 LIVE_LASER_CORE_WHITE_THRESHOLD = (95, 100, -15, 15, -15, 15)
-LIVE_LASER_CORE_HALO_KERNEL = 5
-LIVE_LASER_WHITE_MIN_PIXELS = 3
-LIVE_LASER_WHITE_MAX_PIXELS = 500
-LIVE_LASER_WHITE_MIN_DENSITY = 0.25
-LIVE_LASER_WHITE_MAX_BOX_SIDE = 30
-LIVE_LASER_WHITE_MAX_AREA_FRACTION = 0.02
+LIVE_LASER_PINK_LAB_THRESHOLD = (135, 235, 140, 165, 112, 128)
+LIVE_LASER_CLUSTER_RADIUS_PX = 5
+LIVE_LASER_MIN_PIXELS = 5
+LIVE_LASER_MAX_PIXELS = 1500
+LIVE_LASER_MIN_DENSITY = 0.03
+LIVE_LASER_MAX_BOX_SIDE = 60
+LIVE_LASER_MAX_AREA_FRACTION = 0.10
 LIVE_LASER_ASPECT_RATIO_MIN = 0.20
 LIVE_LASER_ASPECT_RATIO_MAX = 5.00
 LIVE_LASER_ROI_MARGIN_PX = 4
 LIVE_LASER_TRACK_ROI_RADIUS_PX = 56
-LIVE_LASER_NEAR_TRACK_ROI_RADIUS_PX = 40
-LIVE_LASER_TRACK_GATE_PX = 120.0
+LIVE_LASER_TRACK_GATE_PX = 60.0
+LIVE_LASER_SEARCH_ANCHOR_MISSES = 12
+LIVE_LASER_TARGET_INSET_FRACTION = 0.10
+LIVE_LASER_RECOVERY_ROI_RADIUS_PX = 96
 LIVE_LASER_SMOOTHING_ALPHA_STATIC = 0.35
 LIVE_LASER_SMOOTHING_ALPHA_MOVING = 0.80
 LIVE_LASER_CENTER_DEADBAND_PX = 1.0
 LIVE_LASER_MAX_STEP_PX = 18.0
+LIVE_LASER_JUMP_GUARD_PX = 5.0
+LIVE_LASER_JUMP_CONFIRM_RADIUS_PX = 3.0
+LIVE_LASER_JUMP_CONFIRM_FRAMES = 2
 
 # 目标外框 300×210 mm，实际内框 260×170 mm，
 # 因此黑胶带宽度为 (300-260)/2 = (210-170)/2 = 20 mm。
@@ -137,8 +158,19 @@ MAX_VALID_DISTANCE_M = 2.00
 # only until the MaixCAM2 camera/lens/laser installation is recalibrated.
 CALIBRATION_PROFILE = "k230-inherited-placeholder"
 CALIBRATION_JSON_PATH = "/root/maixcam2_aim/calibration.json"
-# Disable old files until the MaixCAM2 calibration is regenerated.
-USE_CAMERA_JSON_CALIBRATION = False
+TARGET_CALIBRATION_SCHEMA = "maixcam2-target-three-distance-v1"
+TARGET_RANGE_CALIBRATION_SCHEMA = "maixcam2-target-range-linear-v1"
+TARGET_CALIBRATION_MODE = "auto"  # auto / force / off
+TARGET_CALIBRATION_ROOT = "/root/maixcam2_aim/calibration"
+TARGET_CALIBRATION_DISTANCES_M = (0.5, 1.0, 1.5)
+KEY_CALIBRATION_DEBOUNCE_MS = 800
+TARGET_CALIBRATION_MAX_CENTER_OFFSET = 0.18
+TARGET_CALIBRATION_MAX_SIDE_RATIO_ERROR = 0.10
+TARGET_CALIBRATION_MAX_FOCAL_RATIO_ERROR = 0.10
+TARGET_CALIBRATION_MAX_RANGE_ERROR_M = 0.030
+# A schema-validated MaixCAM2 calibration is loaded automatically. Until the
+# new file exists, startup falls back to the K230 placeholder above.
+USE_CAMERA_JSON_CALIBRATION = True
 USE_LASER_JSON_CALIBRATION = False
 CAMERA_CALIBRATION = {
     # K230 placeholder, not a MaixCAM2 calibration.
@@ -154,6 +186,7 @@ CAMERA_CALIBRATION = {
         0.1146951914,
     ),
 }
+ACTIVE_CAMERA_CALIBRATION = CAMERA_CALIBRATION
 # K230 laser placeholder, not a MaixCAM2 calibration.
 LASER_ORIGIN_MM = (-1.068, 17.549, 0.0)
 LASER_DIRECTION = (0.003813, -0.007213, 0.999967)
@@ -356,6 +389,7 @@ SMOOTH_MOTION_FAST_PX = 10.0
 RECAPTURE_ROI_FRAMES = 8
 RECAPTURE_FULL_FRAMES = 12
 RECAPTURE_ROI_MARGIN_FACTOR = 0.30
+TRACK_FULL_FALLBACK_ENABLED = True
 LIGHT_FALLBACK_ENABLED = True
 
 # 使用 None 保持传感器增益不变；后续若暗光测试显示画面过暗，
@@ -936,10 +970,10 @@ def calculate_distance_metrics(corners, width, height, is_inner):
 
     # cx/cy 用于像平面坐标和位姿计算；深度只依赖 fx、fy。
     distance_width = (
-        CAMERA_CALIBRATION["fx"] * width_m / max(1.0, width_px)
+        ACTIVE_CAMERA_CALIBRATION["fx"] * width_m / max(1.0, width_px)
     )
     distance_height = (
-        CAMERA_CALIBRATION["fy"] * height_m / max(1.0, height_px)
+        ACTIVE_CAMERA_CALIBRATION["fy"] * height_m / max(1.0, height_px)
     )
     larger_distance = max(distance_width, distance_height)
 
@@ -1891,6 +1925,10 @@ def _geometry_reject_code(message):
 
 
 def _load_calibration():
+    global CALIBRATION_PROFILE
+    global ACTIVE_CAMERA_CALIBRATION
+    global POSE_RANGE_CAL_SCALE
+    global POSE_RANGE_CAL_OFFSET_M
     camera_values = CAMERA_CALIBRATION
     origin = LASER_ORIGIN_MM
     direction = _vec_unit(LASER_DIRECTION)
@@ -1899,23 +1937,78 @@ def _load_calibration():
             with open(CALIBRATION_JSON_PATH, "r") as stream:
                 data = json.load(stream)
             camera = data["camera"]
-            laser = data["laser"]
+            laser = data.get("laser", {})
             if USE_CAMERA_JSON_CALIBRATION:
+                if camera.get("schema") != TARGET_CALIBRATION_SCHEMA:
+                    raise ValueError("camera calibration schema mismatch")
                 if camera.get("calibrated") is not True:
                     raise ValueError("camera not calibrated")
                 if (camera.get("width"), camera.get("height")) != (
                     FRAME_WIDTH, FRAME_HEIGHT
                 ):
                     raise ValueError("calibration resolution mismatch")
+                calibration_values = (
+                    float(camera["fx"]),
+                    float(camera["fy"]),
+                    float(camera["cx"]),
+                    float(camera["cy"]),
+                )
+                if not all(math.isfinite(value) for value in calibration_values):
+                    raise ValueError("camera calibration contains non-finite values")
+                if calibration_values[0] <= 0.0 or calibration_values[1] <= 0.0:
+                    raise ValueError("camera focal length must be positive")
+                if not (
+                    0.0 <= calibration_values[2] < FRAME_WIDTH
+                    and 0.0 <= calibration_values[3] < FRAME_HEIGHT
+                ):
+                    raise ValueError("camera principal point is outside frame")
+                distortion = tuple(
+                    float(value)
+                    for value in camera.get("distortion", ())
+                )
+                if len(distortion) != 5:
+                    raise ValueError("distortion must contain five values")
+                if not all(math.isfinite(value) for value in distortion):
+                    raise ValueError("distortion contains non-finite values")
+                if int(camera.get("image_count", 0)) != 3:
+                    raise ValueError(
+                        "target calibration requires three images"
+                    )
+                range_calibration = data.get("range_calibration", {})
+                if range_calibration.get("schema") != \
+                        TARGET_RANGE_CALIBRATION_SCHEMA:
+                    raise ValueError("range calibration schema mismatch")
+                if range_calibration.get("calibrated") is not True:
+                    raise ValueError("range calibration is incomplete")
+                range_scale = float(
+                    range_calibration.get("scale", float("nan"))
+                )
+                range_offset = float(
+                    range_calibration.get("offset_m", float("nan"))
+                )
+                range_max_error = float(
+                    range_calibration.get("max_error_m", float("inf"))
+                )
+                if (
+                    not math.isfinite(range_scale)
+                    or not math.isfinite(range_offset)
+                    or not math.isfinite(range_max_error)
+                    or range_scale <= 0.0
+                    or range_max_error > 0.03
+                ):
+                    raise ValueError("range calibration is invalid")
+                POSE_RANGE_CAL_SCALE = range_scale
+                POSE_RANGE_CAL_OFFSET_M = range_offset
                 camera_values = {
-                    "fx": float(camera["fx"]),
-                    "fy": float(camera["fy"]),
-                    "cx": float(camera["cx"]),
-                    "cy": float(camera["cy"]),
-                    "distortion": tuple(
-                        camera.get("distortion", (0,) * 5)
-                    ),
+                    "fx": calibration_values[0],
+                    "fy": calibration_values[1],
+                    "cx": calibration_values[2],
+                    "cy": calibration_values[3],
+                    "distortion": distortion,
                 }
+                CALIBRATION_PROFILE = str(
+                    camera.get("profile", "maixcam2-intrinsics")
+                )
             if (
                 USE_LASER_JSON_CALIBRATION
                 and laser.get("calibrated") is True
@@ -1924,9 +2017,30 @@ def _load_calibration():
                 direction = _vec_unit(tuple(
                     float(value) for value in laser["direction"]
                 ))
-            print("[GEOM] calibration.json loaded")
+            print(
+                "[GEOM] calibration.json loaded: {} method={}{} "
+                "fx={:.3f} fy={:.3f}".format(
+                    CALIBRATION_PROFILE,
+                    camera.get(
+                        "calibration_method",
+                        "three_distance_frontal_target",
+                    ),
+                    " range_scale={:.4f} offset={:.4f}m".format(
+                        POSE_RANGE_CAL_SCALE,
+                        POSE_RANGE_CAL_OFFSET_M,
+                    ),
+                    camera_values["fx"],
+                    camera_values["fy"],
+                )
+            )
+        except FileNotFoundError:
+            print(
+                "[GEOM] calibration.json not found; "
+                "using K230 placeholder"
+            )
         except Exception as exc:
             print("[GEOM] calibration fallback:", exc)
+    ACTIVE_CAMERA_CALIBRATION = camera_values
     camera = PoseCamera(
         FRAME_WIDTH,
         FRAME_HEIGHT,
@@ -2094,16 +2208,43 @@ def _point_in_convex_quad(point, corners):
     return positive == 4 or negative == 4
 
 
+def _inset_convex_quad(corners, fraction):
+    fraction = max(0.0, min(0.45, float(fraction)))
+    center_x = sum(point[0] for point in corners) / len(corners)
+    center_y = sum(point[1] for point in corners) / len(corners)
+    scale = 1.0 - fraction
+    return tuple(
+        (
+            center_x + (point[0] - center_x) * scale,
+            center_y + (point[1] - center_y) * scale,
+        )
+        for point in corners
+    )
+
+
 def _distance_between(first, second):
     delta_x = first[0] - second[0]
     delta_y = first[1] - second[1]
     return math.sqrt(delta_x * delta_x + delta_y * delta_y)
 
 
-def _make_live_laser_roi(target, previous_center=None):
+def _make_live_laser_roi(
+    target,
+    previous_center=None,
+    allow_outside_target=False,
+):
     corners = target.get("corners")
     if corners is None or len(corners) != 4:
         return None
+    if previous_center is not None and allow_outside_target:
+        radius = LIVE_LASER_RECOVERY_ROI_RADIUS_PX
+        left = max(0, int(previous_center[0]) - radius)
+        top = max(0, int(previous_center[1]) - radius)
+        right = min(FRAME_WIDTH, int(previous_center[0]) + radius)
+        bottom = min(FRAME_HEIGHT, int(previous_center[1]) + radius)
+        if right <= left or bottom <= top:
+            return None
+        return (left, top, right - left, bottom - top)
     left = int(min(point[0] for point in corners)) - LIVE_LASER_ROI_MARGIN_PX
     top = int(min(point[1] for point in corners)) - LIVE_LASER_ROI_MARGIN_PX
     right = int(max(point[0] for point in corners)) + LIVE_LASER_ROI_MARGIN_PX
@@ -2116,9 +2257,6 @@ def _make_live_laser_roi(target, previous_center=None):
         return None
     if previous_center is not None:
         track_radius = LIVE_LASER_TRACK_ROI_RADIUS_PX
-        if target.get("distance_m", NEAR_TRACK_DISTANCE_M + 1.0) <= \
-                NEAR_TRACK_DISTANCE_M:
-            track_radius = LIVE_LASER_NEAR_TRACK_ROI_RADIUS_PX
         tracked_left = max(
             left,
             int(previous_center[0]) - track_radius,
@@ -2147,36 +2285,42 @@ def _select_live_laser_spot(
     blobs,
     target_corners,
     previous_center=None,
+    allow_outside_target=False,
 ):
     candidates = []
     last_reason = "none"
     target_area = abs(polygon_area(target_corners))
+    safe_corners = _inset_convex_quad(
+        target_corners,
+        LIVE_LASER_TARGET_INSET_FRACTION,
+    )
     for blob in blobs:
         if isinstance(blob, dict):
             item = dict(blob)
         else:
             item = _live_blob_info(blob)
         last_reason = "ok"
-        if item["pixels"] < LIVE_LASER_WHITE_MIN_PIXELS:
+        if item["pixels"] < LIVE_LASER_MIN_PIXELS:
             last_reason = "pixels"
             continue
-        if item["pixels"] > LIVE_LASER_WHITE_MAX_PIXELS:
+        if item["pixels"] > LIVE_LASER_MAX_PIXELS:
             last_reason = "pixels_max"
             continue
         if (
             target_area > 0.0
-            and item["pixels"] > LIVE_LASER_WHITE_MAX_AREA_FRACTION * target_area
+            and item["pixels"] >
+            LIVE_LASER_MAX_AREA_FRACTION * target_area
         ):
             last_reason = "area_ratio"
             continue
         if (
             item["w"] <= 0 or item["h"] <= 0 or
-            item["w"] > LIVE_LASER_WHITE_MAX_BOX_SIDE or
-            item["h"] > LIVE_LASER_WHITE_MAX_BOX_SIDE
+            item["w"] > LIVE_LASER_MAX_BOX_SIDE or
+            item["h"] > LIVE_LASER_MAX_BOX_SIDE
         ):
             last_reason = "size"
             continue
-        if item["density"] < LIVE_LASER_WHITE_MIN_DENSITY:
+        if item["density"] < LIVE_LASER_MIN_DENSITY:
             last_reason = "density"
             continue
         aspect = item["w"] / float(item["h"])
@@ -2186,12 +2330,19 @@ def _select_live_laser_spot(
         ):
             last_reason = "aspect"
             continue
-        if not _point_in_convex_quad(
-            (item["cx"], item["cy"]),
-            target_corners,
-        ):
-            last_reason = "outside"
-            continue
+        if not allow_outside_target:
+            if not _point_in_convex_quad(
+                (item["cx"], item["cy"]),
+                target_corners,
+            ):
+                last_reason = "outside"
+                continue
+            if not _point_in_convex_quad(
+                (item["cx"], item["cy"]),
+                safe_corners,
+            ):
+                last_reason = "border"
+                continue
 
         if previous_center is not None:
             distance = _distance_between(
@@ -2206,12 +2357,31 @@ def _select_live_laser_spot(
             proximity = 0.5
 
         item["aspect"] = aspect
-        item["score"] = (
-            item["density"] * 0.55 +
-            min(item["pixels"] / 500.0, 1.0) * 0.25 +
-            proximity * 0.20
+        size_score = min(item["pixels"] / 20.0, 1.0)
+        brightness_score = max(
+            0.0,
+            min(
+                1.0,
+                (float(item.get("luma_peak", 250.0)) - 135.0) / 115.0,
+            ),
         )
-        item["source"] = item.get("source", "white")
+        density_score = max(
+            0.0,
+            min(1.0, float(item["density"]) / 0.75),
+        )
+        item["score"] = (
+            size_score * 0.35 +
+            brightness_score * 0.20 +
+            density_score * 0.20 +
+            proximity * 0.25
+        )
+        item["score_components"] = (
+            size_score,
+            brightness_score,
+            density_score,
+            proximity,
+        )
+        item["source"] = item.get("source", "laser_cluster")
         item["reason"] = "ok"
         candidates.append(item)
 
@@ -2224,35 +2394,105 @@ def _select_live_laser_spot(
     return candidates[0], "ok"
 
 
-def _laser_blobs_from_mask(mask, offset_x, offset_y, source):
-    count, _labels, stats, centroids = cv2.connectedComponentsWithStats(
-        mask,
+def _laser_cluster_blobs_from_masks(
+    mask,
+    core_mask,
+    offset_x,
+    offset_y,
+    merge_radius,
+    luma_map=None,
+):
+    radius = max(1, int(merge_radius))
+    kernel = cv2.getStructuringElement(
+        cv2.MORPH_ELLIPSE,
+        (radius * 2 + 1, radius * 2 + 1),
+    )
+    connected = cv2.dilate(mask, kernel)
+    count, labels, stats, _centroids = cv2.connectedComponentsWithStats(
+        connected,
         connectivity=8,
     )
     blobs = []
     for index in range(1, count):
-        left, top, width, height, pixels = [
+        left, top, width, height, _connected_pixels = [
             int(value) for value in stats[index]
         ]
-        if pixels < LIVE_LASER_WHITE_MIN_PIXELS:
+        region_labels = labels[
+            top:top + height,
+            left:left + width,
+        ]
+        region_mask = mask[
+            top:top + height,
+            left:left + width,
+        ]
+        ys, xs = np.where((region_labels == index) & (region_mask > 0))
+        pixels = len(xs)
+        if pixels == 0:
             continue
-        center_x, center_y = centroids[index]
+        xs = xs + left
+        ys = ys + top
+        blob_left = int(np.min(xs))
+        blob_top = int(np.min(ys))
+        blob_right = int(np.max(xs))
+        blob_bottom = int(np.max(ys))
+        width = blob_right - blob_left + 1
+        height = blob_bottom - blob_top + 1
+        core_pixels = core_mask[ys, xs] > 0
+        pink_pixels = mask[ys, xs] > 0
+        if luma_map is not None:
+            values = luma_map[ys, xs].astype(np.float32)
+            luma_peak = float(np.max(values))
+        else:
+            luma_peak = 0.0
+            values = np.ones(pixels, dtype=np.float32) * 150.0
+        if np.any(core_pixels):
+            center_pixels = core_pixels
+            weights = np.maximum(values - 240.0, 1.0)
+            source = "white_core"
+        else:
+            center_pixels = pink_pixels
+            weights = np.maximum(values - 140.0, 1.0)
+            source = "pink_cluster"
+        center_xs = xs[center_pixels]
+        center_ys = ys[center_pixels]
+        center_weights = weights[center_pixels]
+        total = float(np.sum(center_weights))
+        if total <= 0.0:
+            continue
+        center_x = float(
+            np.sum(center_xs * center_weights) / total
+        )
+        center_y = float(
+            np.sum(center_ys * center_weights) / total
+        )
         blobs.append({
-            "x": left + offset_x,
-            "y": top + offset_y,
+            "x": blob_left + offset_x,
+            "y": blob_top + offset_y,
             "w": width,
             "h": height,
             "pixels": pixels,
-            "cx": float(center_x) + offset_x,
-            "cy": float(center_y) + offset_y,
+            "cx": center_x + offset_x,
+            "cy": center_y + offset_y,
             "density": pixels / float(max(1, width * height)),
+            "luma_peak": luma_peak,
+            "core_pixels": int(np.count_nonzero(core_pixels)),
+            "pink_pixels": int(np.count_nonzero(pink_pixels)),
             "source": source,
         })
     return blobs
 
 
-def _find_live_laser_spot(bgr, target, previous_center=None):
-    roi = _make_live_laser_roi(target, previous_center)
+def _find_live_laser_spot(
+    bgr,
+    target,
+    previous_center=None,
+    recovery=False,
+):
+    roi = _make_live_laser_roi(
+        target,
+        previous_center,
+        allow_outside_target=recovery,
+    )
     if roi is None:
         return None, "roi"
     x0, y0, roi_w, roi_h = roi
@@ -2263,18 +2503,18 @@ def _find_live_laser_spot(bgr, target, previous_center=None):
 
         lab = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2LAB)
         l_min, l_max, a_min, a_max, b_min, b_max = \
-            LIVE_LASER_HALO_LAB_THRESHOLD
-        halo_lower = np.array([
+            LIVE_LASER_PINK_LAB_THRESHOLD
+        pink_lower = np.array([
             max(0, min(255, int(l_min))),
             max(0, min(255, int(a_min))),
             max(0, min(255, int(b_min))),
         ], dtype=np.uint8)
-        halo_upper = np.array([
+        pink_upper = np.array([
             max(0, min(255, int(l_max))),
             max(0, min(255, int(a_max))),
             max(0, min(255, int(b_max))),
         ], dtype=np.uint8)
-        halo_mask = cv2.inRange(lab, halo_lower, halo_upper)
+        pink_mask = cv2.inRange(lab, pink_lower, pink_upper)
 
         core_l_min, core_l_max, core_a_min, core_a_max, \
             core_b_min, core_b_max = LIVE_LASER_CORE_WHITE_THRESHOLD
@@ -2289,25 +2529,20 @@ def _find_live_laser_spot(bgr, target, previous_center=None):
             max(0, min(255, int(core_b_max) + 128)),
         ], dtype=np.uint8)
         core_mask = cv2.inRange(lab, core_lower, core_upper)
-        halo_kernel_size = LIVE_LASER_CORE_HALO_KERNEL
-        halo_kernel = cv2.getStructuringElement(
-            cv2.MORPH_ELLIPSE,
-            (halo_kernel_size, halo_kernel_size),
-        )
-        halo_neighborhood = cv2.dilate(halo_mask, halo_kernel)
-        near_halo_core = cv2.bitwise_and(core_mask, halo_neighborhood)
-        laser_mask = cv2.bitwise_or(halo_mask, near_halo_core)
-
-        laser_blobs = _laser_blobs_from_mask(
+        laser_mask = cv2.bitwise_or(core_mask, pink_mask)
+        laser_blobs = _laser_cluster_blobs_from_masks(
             laser_mask,
+            core_mask,
             x0,
             y0,
-            "laser",
+            LIVE_LASER_CLUSTER_RADIUS_PX,
+            luma_map=lab[:, :, 0],
         )
         return _select_live_laser_spot(
             laser_blobs,
             target["corners"],
             previous_center,
+            allow_outside_target=recovery,
         )
     except Exception:
         return None, "opencv"
@@ -2345,14 +2580,36 @@ def _smooth_live_laser_spot(previous, measured):
 
 
 class LiveLaserSpotTracker(object):
-    """参考 main(1).py 的红色激光连通域检测与跨帧平滑。"""
+    """MaixCAM2 单一只距离无关路径的白核/粉红聚类与跳变保护。"""
 
     def __init__(self):
         self.last = None
         self.status = "wait"
+        self.search_anchor = None
+        self.anchor_misses = 0
+        self.pending_jump = None
+        self.pending_jump_frames = 0
+
+    def _clear_pending_jump(self):
+        self.pending_jump = None
+        self.pending_jump_frames = 0
+
+    def _hold_anchor(self, target, source):
+        held = dict(self.search_anchor)
+        held["source"] = source
+        held["held"] = True
+        held["held_frames"] = self.anchor_misses
+        return self._as_point(held, target)
+
+    def _expected_anchor_center(self, target):
+        if self.search_anchor is None:
+            return None
+        # 激光器和相机刚性安装在同一个云台上。底盘或目标移动时，激光
+        # 在图像中的位置基本不变，不能把锚点按靶心位移一起移动。
+        return (self.search_anchor["cx"], self.search_anchor["cy"])
 
     def _as_point(self, spot, target):
-        return {
+        point = {
             "x": spot["cx"],
             "y": spot["cy"],
             "cx": spot["cx"],
@@ -2363,24 +2620,41 @@ class LiveLaserSpotTracker(object):
             "density": spot.get("density", 0.0),
             "w": spot.get("w", 0),
             "h": spot.get("h", 0),
+            "luma_peak": spot.get("luma_peak", 0.0),
+            "core_pixels": spot.get("core_pixels", 0),
+            "pink_pixels": spot.get("pink_pixels", 0),
+            "score": spot.get("score", 0.0),
         }
+        if spot.get("held"):
+            point["held"] = True
+            point["held_frames"] = spot.get("held_frames", 0)
+        return point
 
     def update(self, bgr, target):
         corners = target.get("corners") if target is not None else None
         if corners is None or len(corners) != 4:
             self.last = None
+            self.search_anchor = None
+            self.anchor_misses = 0
+            self._clear_pending_jump()
             self.status = "lost:roi"
             return None, self.status
 
-        previous_center = None
-        if self.last is not None:
-            previous_center = (self.last["cx"], self.last["cy"])
+        previous_center = self._expected_anchor_center(target)
 
         measured, reason = _find_live_laser_spot(
             bgr,
             target,
             previous_center,
         )
+        if measured is None and previous_center is not None:
+            measured, fallback_reason = _find_live_laser_spot(
+                bgr,
+                target,
+                previous_center,
+                recovery=True,
+            )
+            reason = "recovery:" + fallback_reason
         if measured is not None and not _point_in_convex_quad(
             (measured["cx"], measured["cy"]),
             corners,
@@ -2389,12 +2663,71 @@ class LiveLaserSpotTracker(object):
             reason = "target_jump"
 
         if measured is not None:
+            if previous_center is not None:
+                jump_distance = _distance_between(
+                    (measured["cx"], measured["cy"]),
+                    previous_center,
+                )
+                if jump_distance > LIVE_LASER_JUMP_GUARD_PX:
+                    if self.pending_jump is not None:
+                        pending_distance = _distance_between(
+                            (measured["cx"], measured["cy"]),
+                            (self.pending_jump["cx"], self.pending_jump["cy"]),
+                        )
+                    else:
+                        pending_distance = None
+                    if (
+                        pending_distance is not None
+                        and pending_distance <=
+                        LIVE_LASER_JUMP_CONFIRM_RADIUS_PX
+                    ):
+                        self.pending_jump_frames += 1
+                        self.pending_jump = dict(measured)
+                    else:
+                        self.pending_jump = dict(measured)
+                        self.pending_jump_frames = 1
+                    if self.pending_jump_frames < \
+                            LIVE_LASER_JUMP_CONFIRM_FRAMES:
+                        self.anchor_misses += 1
+                        if self.anchor_misses >= \
+                                LIVE_LASER_SEARCH_ANCHOR_MISSES:
+                            self.search_anchor = None
+                            self.anchor_misses = 0
+                            self._clear_pending_jump()
+                            self.status = (
+                                "lost:hold_expired:jump_confirmation"
+                            )
+                            return None, self.status
+                        self.status = "hold:{}:jump_pending:{}".format(
+                            self.anchor_misses,
+                            self.pending_jump_frames,
+                        )
+                        return (
+                            self._hold_anchor(target, "jump_guard"),
+                            self.status,
+                        )
+            self._clear_pending_jump()
             item = _smooth_live_laser_spot(self.last, measured)
             self.last = item
+            self.search_anchor = dict(item)
+            self.anchor_misses = 0
             self.status = "live:" + item.get("source", "unknown")
             return self._as_point(item, target), self.status
 
         self.last = None
+        self._clear_pending_jump()
+        self.anchor_misses += 1
+        if self.anchor_misses >= LIVE_LASER_SEARCH_ANCHOR_MISSES:
+            self.search_anchor = None
+            self.anchor_misses = 0
+            self.status = "lost:hold_expired:" + reason
+            return None, self.status
+        if self.search_anchor is not None:
+            self.status = "hold:{}:{}".format(
+                self.anchor_misses,
+                reason,
+            )
+            return self._hold_anchor(target, "anchor_hold"), self.status
         self.status = "lost:" + reason
         return None, self.status
 
@@ -2854,6 +3187,109 @@ def detect_with_opencv(
     return candidates
 
 
+def detect_with_white_region(
+    gray,
+    profile,
+    diagnostics=None,
+    detection_roi=None,
+    min_white_ratio=TRACK_MIN_WHITE_RATIO,
+    raw_rectangles=None,
+):
+    """Recover the inner white paper when the Canny outline is fragmented."""
+    detection_img, offset_x, offset_y = crop_for_detection(gray, detection_roi)
+    if detection_img.size == 0:
+        return []
+
+    threshold = int(profile.get(
+        "white_threshold",
+        PROFILE_NORMAL["white_threshold"],
+    ))
+    threshold = max(1, min(254, threshold))
+    _, mask = cv2.threshold(
+        detection_img,
+        threshold,
+        255,
+        cv2.THRESH_BINARY,
+    )
+    contours, _hierarchy = cv2.findContours(
+        mask,
+        cv2.RETR_EXTERNAL,
+        cv2.CHAIN_APPROX_SIMPLE,
+    )
+    min_area = max(float(MIN_ABSOLUTE_AREA), 16.0)
+    candidates = []
+    for contour in contours:
+        contour_area = cv2.contourArea(contour)
+        if contour_area < min_area:
+            continue
+        perimeter = cv2.arcLength(contour, True)
+        if perimeter < 12.0:
+            continue
+        approximation = cv2.approxPolyDP(
+            contour,
+            APPROX_EPSILON * perimeter,
+            True,
+        )
+        if len(approximation) != 4 or not cv2.isContourConvex(approximation):
+            continue
+        raw = [
+            (
+                float(point[0][0] + offset_x),
+                float(point[0][1] + offset_y),
+            )
+            for point in approximation
+        ]
+        corners = order_corners(raw)
+        if len(corners) != 4:
+            continue
+        valid = True
+        vectors = []
+        for index in range(4):
+            first = corners[index]
+            second = corners[(index + 1) % 4]
+            delta_x = second[0] - first[0]
+            delta_y = second[1] - first[1]
+            length = math.sqrt(delta_x * delta_x + delta_y * delta_y)
+            if length < 5.0:
+                valid = False
+                break
+            vectors.append((delta_x / length, delta_y / length))
+        if not valid:
+            continue
+        for index in range(4):
+            first = vectors[index]
+            second = vectors[(index + 1) % 4]
+            cosine = abs(
+                first[0] * second[0] + first[1] * second[1]
+            )
+            if cosine > MAX_ANGLE_COS:
+                valid = False
+                break
+        if not valid:
+            continue
+        if raw_rectangles is not None:
+            raw_rectangles.append(tuple(corners))
+        candidate = build_candidate(
+            gray,
+            corners,
+            profile,
+            "white_region",
+            diagnostics,
+            min_white_ratio,
+        )
+        if candidate is not None:
+            candidate["source"] = "white_region_fallback"
+            candidates.append(candidate)
+
+    bump_diagnostic(diagnostics, "white_region_raw", len(contours))
+    bump_diagnostic(
+        diagnostics,
+        "white_region_count",
+        len(candidates),
+    )
+    return candidates
+
+
 def detect_candidates(
     gray,
     profile,
@@ -2880,6 +3316,28 @@ def detect_candidates(
     )
 
     candidates = opencv_candidates
+
+    # 近距离大目标可能在一帧内移出很窄的跟踪 ROI，或在大目标情况下
+    # 被低成本中心预筛选误拒。只在 ROI 检测完全失败时做一次全图回退，
+    # 正常跟踪帧不承担额外开销。
+    if (
+        not candidates
+        and detection_mode in ("track", "recapture_roi")
+        and TRACK_FULL_FALLBACK_ENABLED
+    ):
+        bump_diagnostic(diagnostics, "track_full_fallback")
+        fallback_cv = detect_with_opencv(
+            gray,
+            profile,
+            diagnostics,
+            None,
+            min_white_ratio,
+            None,
+            raw_rectangles,
+        )
+        for candidate in fallback_cv:
+            candidate["source"] = "opencv_track_fallback"
+        candidates = fallback_cv
 
     # 所有检测状态统一使用 OpenCV。
     if detection_mode in ("search", "recapture_full"):
@@ -2919,6 +3377,24 @@ def detect_candidates(
             candidates = long_cv
             if candidates:
                 bump_diagnostic(diagnostics, "long_range_hit")
+
+    # Canny 在靶框正对相机时可能断裂，而完整白纸内框仍连续。该恢复作为
+    # 所有状态的最后一道检测路径，只在前面全部 Canny 路径都没有候选时
+    # 执行，不改变正常帧的检测频率和耗时。
+    if (
+        not candidates
+        and WHITE_REGION_FALLBACK_ENABLED
+        and detection_mode in TRACKER_DETECTION_MODES
+    ):
+        bump_diagnostic(diagnostics, "white_region_fallback", 1)
+        candidates = detect_with_white_region(
+            gray,
+            profile,
+            diagnostics,
+            detection_roi,
+            min_white_ratio,
+            raw_rectangles,
+        )
 
     if diagnostics is not None:
         diagnostics["candidate_count"] = len(candidates)
@@ -3422,8 +3898,8 @@ def calculate_gimbal_error(target, laser_point):
     """用当前相机内参把靶心-光斑像素差换算成真实角度。"""
     if target is None or laser_point is None:
         return None
-    fx = CAMERA_CALIBRATION["fx"]
-    fy = CAMERA_CALIBRATION["fy"]
+    fx = ACTIVE_CAMERA_CALIBRATION["fx"]
+    fy = ACTIVE_CAMERA_CALIBRATION["fy"]
     return {
         "yaw_deg": math.degrees(math.atan2(
             target["cx"] - laser_point["x"],
@@ -3550,6 +4026,195 @@ def ensure_dir(path):
             raise
 
 
+def route_diagnostic_reason(
+    raw_rectangle_count,
+    candidate_count,
+    rectangle_miss_frames,
+    candidate_miss_frames,
+):
+    if rectangle_miss_frames >= ROUTE_DIAGNOSTICS_RECT_MISS_FRAMES:
+        return "rectangle_miss:{}".format(
+            rectangle_miss_frames,
+        )
+    if (
+        raw_rectangle_count > 0
+        and candidate_count == 0
+        and candidate_miss_frames >= ROUTE_DIAGNOSTICS_RECT_MISS_FRAMES
+    ):
+        return "candidate_miss:{}".format(candidate_miss_frames)
+    return None
+
+
+def should_capture_route_diagnostic(
+    enabled,
+    armed,
+    reason,
+    now_ms,
+    last_capture_ms,
+    cooldown_ms=ROUTE_DIAGNOSTICS_COOLDOWN_MS,
+):
+    return bool(
+        enabled
+        and armed
+        and reason
+        and (now_ms - last_capture_ms) >= cooldown_ms
+    )
+
+
+def build_diagnostic_canny(gray, profile):
+    kernel = OPENCV_GAUSSIAN_KERNEL
+    if kernel >= 3:
+        if kernel % 2 == 0:
+            kernel += 1
+        source = cv2.GaussianBlur(gray, (kernel, kernel), 0)
+    else:
+        source = gray
+    low = max(1, int(profile.get("canny_low", CANNY_LOW)))
+    high = max(low + 1, int(profile.get("canny_high", CANNY_HIGH)))
+    return cv2.Canny(source, low, high)
+
+
+def save_route_diagnostic(
+    bgr,
+    gray,
+    raw_rectangles,
+    candidates,
+    diagnostics,
+    light_profile,
+    detection_roi,
+    tracker,
+    detection_mode,
+    frame_count,
+    laser_point,
+    live_status,
+    anomaly_reason,
+    target_miss_frames,
+    rectangle_miss_frames,
+    candidate_miss_frames,
+    laser_hold_frames,
+):
+    event_ms = int(time.ticks_ms())
+    ensure_dir(ROUTE_DIAGNOSTICS_ROOT)
+    event_dir = os.path.join(
+        ROUTE_DIAGNOSTICS_ROOT,
+        "route_{:010d}_{:06d}".format(event_ms, frame_count),
+    )
+    ensure_dir(event_dir)
+
+    raw_path = os.path.join(event_dir, "raw.jpg")
+    canny_path = os.path.join(event_dir, "canny.jpg")
+    debug_path = os.path.join(event_dir, "debug.jpg")
+    json_path = os.path.join(event_dir, "diagnostics.json")
+
+    edges = build_diagnostic_canny(gray, light_profile)
+    debug_bgr = bgr.copy()
+    if detection_roi is not None:
+        x, y, width, height = detection_roi
+        cv2.rectangle(
+            debug_bgr,
+            (int(x), int(y)),
+            (int(x + width), int(y + height)),
+            (255, 255, 0),
+            1,
+        )
+    if tracker.last is not None:
+        draw_candidate(
+            debug_bgr,
+            tracker.last,
+            False,
+            color=(255, 255, 0),
+        )
+    for rectangle in raw_rectangles:
+        draw_raw_rectangle(
+            debug_bgr,
+            rectangle,
+            color=(255, 255, 255),
+        )
+    for candidate in candidates:
+        draw_candidate(
+            debug_bgr,
+            candidate,
+            False,
+            color=(0, 255, 0),
+        )
+    draw_laser_prediction(
+        debug_bgr,
+        laser_point,
+    )
+    cv2.putText(
+        debug_bgr,
+        "ROUTE DIAG raw={} cand={} mode={} reason={}".format(
+            len(raw_rectangles),
+            len(candidates),
+            detection_mode,
+            anomaly_reason,
+        ),
+        (8, 24),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.52,
+        (255, 255, 255),
+        1,
+        cv2.LINE_AA,
+    )
+
+    if not cv2.imwrite(raw_path, bgr):
+        raise RuntimeError("raw image write failed")
+    if not cv2.imwrite(canny_path, edges):
+        raise RuntimeError("canny image write failed")
+    if not cv2.imwrite(debug_path, debug_bgr):
+        raise RuntimeError("debug image write failed")
+
+    last_distance_m = None
+    last_candidate = None
+    if tracker.last is not None:
+        last_distance_m = tracker.last.get("distance_m")
+        last_candidate = {
+            "x": tracker.last.get("x"),
+            "y": tracker.last.get("y"),
+            "w": tracker.last.get("w"),
+            "h": tracker.last.get("h"),
+            "cx": tracker.last.get("cx"),
+            "cy": tracker.last.get("cy"),
+            "area": tracker.last.get("area"),
+            "distance_m": tracker.last.get("distance_m"),
+            "layer": tracker.last.get("layer"),
+            "inner": tracker.last.get("inner"),
+            "corners": tracker.last.get("corners"),
+        }
+
+    record = {
+        "version": VISION_VERSION,
+        "event_ms": event_ms,
+        "frame_count": frame_count,
+        "tracker_state": tracker.state,
+        "detection_mode": detection_mode,
+        "anomaly_reason": anomaly_reason,
+        "target_miss_frames": target_miss_frames,
+        "rectangle_miss_frames": rectangle_miss_frames,
+        "candidate_miss_frames": candidate_miss_frames,
+        "laser_hold_frames": laser_hold_frames,
+        "detection_roi": detection_roi,
+        "last_distance_m": last_distance_m,
+        "raw_rectangle_count": len(raw_rectangles),
+        "candidate_count": len(candidates),
+        "raw_rectangles": raw_rectangles,
+        "last_candidate": last_candidate,
+        "laser_point": laser_point,
+        "live_laser_status": live_status,
+        "light_profile": light_profile,
+        "diagnostics": diagnostics,
+        "canny": {
+            "low": light_profile.get("canny_low"),
+            "high": light_profile.get("canny_high"),
+            "kernel": OPENCV_GAUSSIAN_KERNEL,
+        },
+    }
+    with open(json_path, "w") as output:
+        json.dump(record, output, ensure_ascii=False, indent=2, default=str)
+    print("route diagnostic:", event_dir)
+    return event_dir
+
+
 def append_capture_record(csv_path, record):
     file_exists = os.path.exists(csv_path)
 
@@ -3616,6 +4281,9 @@ def new_frame_diagnostics(selected_mode):
         "long_range_search": 0,
         "long_range_hit": 0,
         "white_low": 0,
+        "white_region_fallback": 0,
+        "white_region_raw": 0,
+        "white_region_count": 0,
         "pitch_trim_deg": 0.0,
         "geometry_valid": 0,
         "geometry_state": 0,
@@ -3696,15 +4364,40 @@ def draw_laser_prediction(img, laser_point, scale=1.0):
 
     x = int(laser_point["x"] * scale)
     y = int(laser_point["y"] * scale)
-    cv2.circle(img, (x, y), 10, (0, 0, 255), 2)
-    cv2.drawMarker(
+    cv2.circle(
         img,
         (x, y),
+        3,
         (0, 0, 255),
-        markerType=cv2.MARKER_CROSS,
-        markerSize=14,
-        thickness=2,
+        thickness=-1,
+        lineType=cv2.LINE_AA,
     )
+
+
+def save_production_snapshot(bgr):
+    """Save the current raw camera frame for a short C2 press."""
+    if not PRODUCTION_SNAPSHOT_ENABLED or bgr is None:
+        return None
+    try:
+        ensure_dir(PRODUCTION_SNAPSHOT_ROOT)
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:-3]
+        path = os.path.join(
+            PRODUCTION_SNAPSHOT_ROOT,
+            "snapshot_{}.jpg".format(stamp),
+        )
+        suffix = 1
+        while os.path.exists(path):
+            path = os.path.join(
+                PRODUCTION_SNAPSHOT_ROOT,
+                "snapshot_{}_{}.jpg".format(stamp, suffix),
+            )
+            suffix += 1
+        if not cv2.imwrite(path, bgr):
+            raise IOError("cv2.imwrite returned false")
+        return path
+    except Exception as exc:
+        print("snapshot failed:", exc)
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -3765,6 +4458,636 @@ class AimKeyHandler(object):
             return requested
 
 
+class TargetCalibrationKeyHandler(AimKeyHandler):
+    def __init__(self, session):
+        super().__init__()
+        self.session = session
+        self.last_event = "waiting for C2"
+
+    def on_key(self, key_id, state):
+        key_pressed = getattr(
+            getattr(key, "State", object), "KEY_PRESSED", 1
+        )
+        key_released = getattr(
+            getattr(key, "State", object), "KEY_RELEASED", 0
+        )
+        key_long = getattr(
+            getattr(key, "State", object), "KEY_LONG_PRESSED", 2
+        )
+        print("calibration key: id={} state={}".format(key_id, state))
+        if state == key_pressed:
+            self.last_event = "C2 pressed; release to save"
+        elif state == key_released:
+            self.last_event = "C2 released; processing"
+        elif state == key_long:
+            self.last_event = "C2 long press; exiting"
+        super().on_key(key_id, state)
+
+
+def _calibration_write_json(path, data):
+    directory = os.path.dirname(path)
+    if directory:
+        ensure_dir(directory)
+    temp_path = path + ".tmp"
+    with open(temp_path, "w") as stream:
+        json.dump(data, stream, indent=2, ensure_ascii=False)
+        stream.write("\n")
+    try:
+        os.replace(temp_path, path)
+    except Exception:
+        with open(path, "w") as stream:
+            json.dump(data, stream, indent=2, ensure_ascii=False)
+            stream.write("\n")
+        try:
+            os.remove(temp_path)
+        except Exception:
+            pass
+
+
+def _calibration_median(values):
+    ordered = sorted(values)
+    count = len(ordered)
+    if count == 0:
+        raise ValueError("median of empty list")
+    middle = count // 2
+    if count % 2:
+        return float(ordered[middle])
+    return 0.5 * (ordered[middle - 1] + ordered[middle])
+
+
+def _calibration_fit_line(x_values, y_values):
+    count = len(x_values)
+    if count != len(y_values) or count < 2:
+        raise ValueError("linear fit needs at least two pairs")
+    mean_x = sum(x_values) / count
+    mean_y = sum(y_values) / count
+    denominator = sum(
+        (value - mean_x) * (value - mean_x)
+        for value in x_values
+    )
+    if denominator <= 1e-12:
+        raise ValueError("range samples do not contain enough variation")
+    scale = sum(
+        (x_value - mean_x) * (y_value - mean_y)
+        for x_value, y_value in zip(x_values, y_values)
+    ) / denominator
+    offset = mean_y - scale * mean_x
+    return scale, offset
+
+
+def _calibration_ordered_sides(corners):
+    ordered = _geometry_order_quad(corners)
+    top = math.hypot(
+        ordered[1][0] - ordered[0][0],
+        ordered[1][1] - ordered[0][1],
+    )
+    right = math.hypot(
+        ordered[2][0] - ordered[1][0],
+        ordered[2][1] - ordered[1][1],
+    )
+    bottom = math.hypot(
+        ordered[3][0] - ordered[2][0],
+        ordered[3][1] - ordered[2][1],
+    )
+    left = math.hypot(
+        ordered[0][0] - ordered[3][0],
+        ordered[0][1] - ordered[3][1],
+    )
+    return ordered, (top, right, bottom, left)
+
+
+class TargetCalibrationSession(object):
+    def __init__(self):
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        self.session_dir = os.path.join(
+            TARGET_CALIBRATION_ROOT,
+            "{}_three_distance".format(stamp),
+        )
+        self.image_dir = os.path.join(self.session_dir, "images")
+        ensure_dir(self.image_dir)
+        self.samples = []
+        self.finished = False
+        self.message = "place target at 0.50 m"
+
+    @property
+    def expected_distance(self):
+        if len(self.samples) >= len(TARGET_CALIBRATION_DISTANCES_M):
+            return None
+        return TARGET_CALIBRATION_DISTANCES_M[len(self.samples)]
+
+    def validate_target(self, target):
+        if target is None or not target.get("inner"):
+            return False, "inner target not locked"
+        if (
+            abs(float(target["cx"]) - FRAME_WIDTH * 0.5)
+            > FRAME_WIDTH * TARGET_CALIBRATION_MAX_CENTER_OFFSET
+        ):
+            return False, "center target horizontally"
+        if (
+            abs(float(target["cy"]) - FRAME_HEIGHT * 0.5)
+            > FRAME_HEIGHT * TARGET_CALIBRATION_MAX_CENTER_OFFSET
+        ):
+            return False, "center target vertically"
+        ordered, sides = _calibration_ordered_sides(target["corners"])
+        top, right, bottom, left = sides
+        width_error = abs(top - bottom) / max(1.0, 0.5 * (top + bottom))
+        height_error = abs(left - right) / max(1.0, 0.5 * (left + right))
+        if width_error > TARGET_CALIBRATION_MAX_SIDE_RATIO_ERROR:
+            return False, "camera not normal to target: yaw"
+        if height_error > TARGET_CALIBRATION_MAX_SIDE_RATIO_ERROR:
+            return False, "camera not normal to target: pitch"
+        return True, "ready"
+
+    def capture(self, bgr, target, diagnostics, known_distance):
+        valid, reason = self.validate_target(target)
+        if not valid:
+            self.message = reason
+            return False
+        ordered, sides = _calibration_ordered_sides(target["corners"])
+        width_px = 0.5 * (sides[0] + sides[2])
+        height_px = 0.5 * (sides[1] + sides[3])
+        index = len(self.samples) + 1
+        stem = "{:.2f}m".format(known_distance).replace(".", "p")
+        raw_path = os.path.join(
+            self.image_dir,
+            "{}_{}.png".format(index, stem),
+        )
+        if not cv2.imwrite(raw_path, bgr):
+            self.message = "image write failed"
+            return False
+        sample = {
+            "index": index,
+            "known_plane_distance_m": float(known_distance),
+            "image": os.path.relpath(raw_path, self.session_dir),
+            "timestamp": datetime.now().isoformat(timespec="seconds"),
+            "target_layer": "inner",
+            "corners": [[float(x), float(y)] for x, y in ordered],
+            "target_center_px": [
+                float(target["cx"]),
+                float(target["cy"]),
+            ],
+            "target_side_lengths_px": [float(value) for value in sides],
+            "target_width_px": float(width_px),
+            "target_height_px": float(height_px),
+            "candidate_distance_m": float(target.get("distance_m", 0.0)),
+            "vision_fps": float(diagnostics.get("vision_fps", 0.0)),
+        }
+        self.samples.append(sample)
+        self.write_session()
+        if len(self.samples) == len(TARGET_CALIBRATION_DISTANCES_M):
+            self.message = "calculating calibration"
+        else:
+            self.message = "saved; move target to {:.2f} m".format(
+                TARGET_CALIBRATION_DISTANCES_M[len(self.samples)]
+            )
+        print(
+            "calibration capture {}: distance={:.2f}m "
+            "width={:.2f}px height={:.2f}px image={}".format(
+                index,
+                known_distance,
+                width_px,
+                height_px,
+                raw_path,
+            )
+        )
+        return True
+
+    def write_session(self):
+        data = {
+            "schema": TARGET_CALIBRATION_SCHEMA,
+            "version": VISION_VERSION,
+            "created_at": datetime.now().isoformat(timespec="seconds"),
+            "device_id": _device_id(),
+            "resolution": {
+                "width": FRAME_WIDTH,
+                "height": FRAME_HEIGHT,
+            },
+            "target": {
+                "outer_width_m": TARGET_OUTER_WIDTH_M,
+                "outer_height_m": TARGET_OUTER_HEIGHT_M,
+                "black_border_m": BLACK_BORDER_WIDTH_M,
+                "inner_width_m": (
+                    TARGET_OUTER_WIDTH_M -
+                    2.0 * BLACK_BORDER_WIDTH_M
+                ),
+                "inner_height_m": (
+                    TARGET_OUTER_HEIGHT_M -
+                    2.0 * BLACK_BORDER_WIDTH_M
+                ),
+            },
+            "expected_distances_m": list(
+                TARGET_CALIBRATION_DISTANCES_M
+            ),
+            "samples": self.samples,
+        }
+        _calibration_write_json(
+            os.path.join(self.session_dir, "session.json"),
+            data,
+        )
+
+
+def _device_id():
+    try:
+        return str(sys.device_id())
+    except Exception:
+        return "unknown"
+
+
+def _calculate_target_calibration(session):
+    inner_width_m = (
+        TARGET_OUTER_WIDTH_M - 2.0 * BLACK_BORDER_WIDTH_M
+    )
+    inner_height_m = (
+        TARGET_OUTER_HEIGHT_M - 2.0 * BLACK_BORDER_WIDTH_M
+    )
+    fx_samples = []
+    fy_samples = []
+    for sample in session.samples:
+        distance_m = sample["known_plane_distance_m"]
+        fx_samples.append(
+            distance_m * sample["target_width_px"] / inner_width_m
+        )
+        fy_samples.append(
+            distance_m * sample["target_height_px"] / inner_height_m
+        )
+    fx = _calibration_median(fx_samples)
+    fy = _calibration_median(fy_samples)
+    if fx <= 0.0 or fy <= 0.0:
+        raise ValueError("effective focal length is invalid")
+    focal_ratio_error = abs(fx - fy) / max(fx, fy)
+    if focal_ratio_error > TARGET_CALIBRATION_MAX_FOCAL_RATIO_ERROR:
+        raise ValueError(
+            "fx/fy differ by {:.1f}%; check alignment".format(
+                focal_ratio_error * 100.0
+            )
+        )
+
+    cx = (FRAME_WIDTH - 1) * 0.5
+    cy = (FRAME_HEIGHT - 1) * 0.5
+    camera_model = PoseCamera(
+        FRAME_WIDTH,
+        FRAME_HEIGHT,
+        fx,
+        fy,
+        cx,
+        cy,
+        (0.0, 0.0, 0.0, 0.0, 0.0),
+    )
+    actual_distances = []
+    raw_ranges = []
+    pose_depths = []
+    pose_residuals = []
+    for sample in session.samples:
+        pose, residual, _ordered, _refined = _estimate_target_pose(
+            sample["corners"],
+            camera_model,
+            inner_width_m * 1000.0,
+            inner_height_m * 1000.0,
+        )
+        center_camera = pose.camera_point((
+            inner_width_m * 500.0,
+            inner_height_m * 500.0,
+        ))
+        raw_ranges.append(
+            math.sqrt(
+                center_camera[0] * center_camera[0] +
+                center_camera[1] * center_camera[1] +
+                center_camera[2] * center_camera[2]
+            ) / 1000.0
+        )
+        pose_depths.append(center_camera[2] / 1000.0)
+        pose_residuals.append(float(residual))
+        actual_distances.append(sample["known_plane_distance_m"])
+
+    scale, offset = _calibration_fit_line(raw_ranges, actual_distances)
+    fitted = [scale * value + offset for value in raw_ranges]
+    errors = [
+        fitted_value - actual
+        for fitted_value, actual in zip(fitted, actual_distances)
+    ]
+    max_error = max(abs(value) for value in errors)
+    rms_error = math.sqrt(
+        sum(value * value for value in errors) / len(errors)
+    )
+    if max_error > TARGET_CALIBRATION_MAX_RANGE_ERROR_M:
+        raise ValueError(
+            "range fit error is {:.1f} cm; check distances".format(
+                max_error * 100.0
+            )
+        )
+
+    for sample, raw_range, depth, residual in zip(
+        session.samples,
+        raw_ranges,
+        pose_depths,
+        pose_residuals,
+    ):
+        sample["effective_raw_range_m"] = raw_range
+        sample["effective_pose_depth_m"] = depth
+        sample["effective_pose_reprojection_px"] = residual
+
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    return {
+        "schema_version": 1,
+        "camera": {
+            "schema": TARGET_CALIBRATION_SCHEMA,
+            "calibrated": True,
+            "profile": "maixcam2-target-three-distance-{}".format(stamp),
+            "calibration_method": "three_distance_frontal_target",
+            "width": FRAME_WIDTH,
+            "height": FRAME_HEIGHT,
+            "fx": float(fx),
+            "fy": float(fy),
+            "cx": float(cx),
+            "cy": float(cy),
+            "distortion": [0.0, 0.0, 0.0, 0.0, 0.0],
+            "focal_ratio_error": float(focal_ratio_error),
+            "pose_reprojection_max_px": float(max(pose_residuals)),
+            "image_count": len(session.samples),
+            "created_at": datetime.now().isoformat(timespec="seconds"),
+        },
+        "range_calibration": {
+            "schema": TARGET_RANGE_CALIBRATION_SCHEMA,
+            "calibrated": True,
+            "scale": float(scale),
+            "offset_m": float(offset),
+            "rms_error_m": float(rms_error),
+            "max_error_m": float(max_error),
+            "fit_points_m": actual_distances,
+        },
+        "laser": _load_existing_laser_calibration(),
+    }
+
+
+def _load_existing_laser_calibration():
+    if os.path.isfile(CALIBRATION_JSON_PATH):
+        try:
+            with open(CALIBRATION_JSON_PATH, "r") as stream:
+                data = json.load(stream)
+            laser = data.get("laser")
+            if isinstance(laser, dict):
+                return laser
+        except Exception:
+            pass
+    return {
+        "calibrated": False,
+        "origin_mm": list(LASER_ORIGIN_MM),
+        "direction": list(LASER_DIRECTION),
+    }
+
+
+def _target_calibration_required():
+    if TARGET_CALIBRATION_MODE == "force":
+        return True
+    if TARGET_CALIBRATION_MODE == "off":
+        return False
+    if not os.path.isfile(CALIBRATION_JSON_PATH):
+        return True
+    try:
+        with open(CALIBRATION_JSON_PATH, "r") as stream:
+            data = json.load(stream)
+        camera = data.get("camera", {})
+        range_cal = data.get("range_calibration", {})
+        return not (
+            camera.get("schema") == TARGET_CALIBRATION_SCHEMA
+            and camera.get("calibrated") is True
+            and int(camera.get("image_count", 0)) == 3
+            and range_cal.get("schema") ==
+            TARGET_RANGE_CALIBRATION_SCHEMA
+            and range_cal.get("calibrated") is True
+        )
+    except Exception:
+        return True
+
+
+def _draw_target_calibration_overlay(
+    display_bgr,
+    target,
+    session,
+    target_ready,
+    target_reason,
+    key_event,
+):
+    if target is not None:
+        draw_candidate(
+            display_bgr,
+            target,
+            True,
+            color=(0, 255, 0),
+        )
+    lines = (
+        "{}  calibration {}/{}".format(
+            VISION_VERSION,
+            len(session.samples),
+            len(TARGET_CALIBRATION_DISTANCES_M),
+        ),
+        (
+            "place target at {:.2f} m".format(session.expected_distance)
+            if session.expected_distance is not None
+            else "calibration complete"
+        ),
+        "target: {}".format(
+            "READY" if target_ready else target_reason
+        ),
+        "key: {}".format(key_event),
+        "short=C2 save  hold=C2 exit",
+        session.message,
+    )
+    y = 24
+    for index, text in enumerate(lines):
+        if index == 1:
+            color = (0, 255, 0)
+        elif index == 2:
+            color = (0, 255, 0) if target_ready else (0, 165, 255)
+        else:
+            color = (255, 255, 255)
+        cv2.putText(
+            display_bgr,
+            text,
+            (8, y),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.55,
+            color,
+            1,
+            cv2.LINE_AA,
+        )
+        y += 24
+
+
+def target_calibration_main():
+    session = TargetCalibrationSession()
+    session.write_session()
+    tracker = TargetTracker()
+    key_handler = TargetCalibrationKeyHandler(session)
+    key_object = None
+    cam = None
+    disp = None
+    light_profile = PROFILE_NORMAL
+    frame_count = 0
+    last_capture_ms = 0
+    target = None
+
+    try:
+        key_object = key.Key(key_handler.on_key)
+        if hasattr(key_object, "long_press_time"):
+            key_object.long_press_time(KEY_EXIT_LONG_PRESS_MS)
+    except Exception as exc:
+        print("Func key disabled:", exc)
+
+    try:
+        print("calibration mode:", TARGET_CALIBRATION_MODE)
+        print("device:", _device_id())
+        print("UART disabled during calibration")
+        print("distances:", TARGET_CALIBRATION_DISTANCES_M)
+        print("session:", session.session_dir)
+        try:
+            cam = camera.Camera(
+                FRAME_WIDTH,
+                FRAME_HEIGHT,
+                image.Format.FMT_BGR888,
+                fps=SENSOR_FPS,
+                buff_num=1,
+            )
+        except TypeError:
+            cam = camera.Camera(
+                FRAME_WIDTH,
+                FRAME_HEIGHT,
+                image.Format.FMT_BGR888,
+                fps=SENSOR_FPS,
+            )
+        cam.skip_frames(20)
+        disp = display.Display()
+
+        while not app.need_exit():
+            frame = cam.read()
+            bgr = image.image2cv(frame, ensure_bgr=False, copy=True)
+            gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+            if frame_count % PROFILE_EVERY_N_FRAMES == 0:
+                light_profile = make_dynamic_profile(
+                    gray,
+                    None,
+                    (
+                        target is not None
+                        and target.get("distance_m", 99.0) <= 0.70
+                    ),
+                    light_profile,
+                )
+            diagnostics = new_frame_diagnostics(
+                tracker.detection_mode()
+            )
+            candidates = detect_candidates(
+                gray,
+                light_profile,
+                tracker.detection_mode(),
+                diagnostics,
+                tracker.detection_roi(),
+                None,
+                frame_count,
+                tracker.last,
+                None,
+            )
+            target = tracker.update(candidates, diagnostics)
+            target_ready, target_reason = session.validate_target(target)
+
+            capture_requested = key_handler.take_snapshot_request()
+            if capture_requested:
+                print(
+                    "calibration C2 request: target={} ready={} reason={}"
+                    .format(
+                        target is not None,
+                        target_ready,
+                        target_reason,
+                    )
+                )
+                session.message = "C2 received: {}".format(target_reason)
+            if capture_requested and not session.finished:
+                now_ms = time.ticks_ms()
+                if (
+                    last_capture_ms != 0
+                    and now_ms - last_capture_ms <
+                    KEY_CALIBRATION_DEBOUNCE_MS
+                ):
+                    session.message = "key debounce"
+                elif not target_ready:
+                    session.message = target_reason
+                else:
+                    last_capture_ms = now_ms
+                    captured = session.capture(
+                        bgr,
+                        target,
+                        diagnostics,
+                        session.expected_distance,
+                    )
+                    if (
+                        captured
+                        and len(session.samples) ==
+                        len(TARGET_CALIBRATION_DISTANCES_M)
+                    ):
+                        try:
+                            result = _calculate_target_calibration(session)
+                            _calibration_write_json(
+                                CALIBRATION_JSON_PATH,
+                                result,
+                            )
+                            session.finished = True
+                            session.message = "saved calibration.json"
+                            session.write_session()
+                            print(
+                                "calibration complete: {} "
+                                "fx={:.3f} fy={:.3f} "
+                                "range_scale={:.6f} offset={:.4f}m".format(
+                                    CALIBRATION_JSON_PATH,
+                                    result["camera"]["fx"],
+                                    result["camera"]["fy"],
+                                    result["range_calibration"]["scale"],
+                                    result["range_calibration"]["offset_m"],
+                                )
+                            )
+                        except Exception as exc:
+                            if session.samples:
+                                session.samples.pop()
+                            session.write_session()
+                            session.message = "calibration failed: {}".format(
+                                exc
+                            )
+                            print(session.message)
+
+            display_bgr = bgr.copy()
+            _draw_target_calibration_overlay(
+                display_bgr,
+                target,
+                session,
+                target_ready,
+                target_reason,
+                key_handler.last_event,
+            )
+            disp.show(
+                image.cv2image(
+                    display_bgr,
+                    bgr=True,
+                    copy=True,
+                )
+            )
+            frame_count += 1
+            time.sleep_ms(1)
+    except (KeyboardInterrupt, SystemExit):
+        print("calibration stopped")
+    finally:
+        session.write_session()
+        if cam is not None:
+            try:
+                cam.close()
+            except Exception:
+                pass
+        if disp is not None:
+            try:
+                disp.close()
+            except Exception:
+                pass
+        print("calibration session:", session.session_dir)
+        print("message:", session.message)
+
+
 def maixcam2_main():
     serial = None
     cam = None
@@ -3792,10 +5115,17 @@ def maixcam2_main():
     pitch_trim_deg = 0.0
     light_profile = PROFILE_NORMAL
     mean_brightness = 0
-    snapshot_dir = None
-    snapshot_index = 1
+    snapshot_notice_until_ms = 0
+    snapshot_notice_text = ""
+    route_capture_armed = False
+    last_route_capture_ms = -ROUTE_DIAGNOSTICS_COOLDOWN_MS
+    route_rectangle_miss_frames = 0
+    route_candidate_miss_frames = 0
+    route_target_miss_frames = 0
+    route_laser_hold_frames = 0
     laser_window_attempts = 0
     laser_window_hits = 0
+    laser_hold_frames = 0
     laser_step_count = 0
     laser_jump_count = 0
     laser_max_step = 0.0
@@ -3826,6 +5156,11 @@ def maixcam2_main():
         print(
             "Func key: short press=snapshot, hold {}ms=return to launcher"
             .format(KEY_EXIT_LONG_PRESS_MS)
+        )
+        print(
+            "Route diagnostics:",
+            ROUTE_DIAGNOSTICS_ROOT
+            if ROUTE_DIAGNOSTICS_ENABLED else "disabled",
         )
 
         while not app.need_exit():
@@ -3866,6 +5201,10 @@ def maixcam2_main():
             detection_mode = tracker.detection_mode()
             diagnostics = new_frame_diagnostics(detection_mode)
             diagnostics["profile_ms"] = float(profile_ms)
+            detection_roi = tracker.detection_roi()
+            raw_rectangles = (
+                [] if ROUTE_DIAGNOSTICS_ENABLED else None
+            )
 
             detect_start_ms = time.ticks_ms()
             candidates = detect_candidates(
@@ -3873,11 +5212,11 @@ def maixcam2_main():
                 light_profile,
                 detection_mode,
                 diagnostics,
-                tracker.detection_roi(),
+                detection_roi,
                 None,
                 frame_count,
                 tracker.last,
-                None,
+                raw_rectangles,
             )
             diagnostics["detect_ms"] = float(
                 time.ticks_ms() - detect_start_ms
@@ -3904,6 +5243,23 @@ def maixcam2_main():
                 diagnostics["pose_range_ms"] = float(
                     time.ticks_ms() - range_start_ms
                 )
+
+            if target is not None:
+                route_capture_armed = True
+                route_target_miss_frames = 0
+            else:
+                route_target_miss_frames += 1
+            if len(raw_rectangles or []) == 0:
+                route_rectangle_miss_frames += 1
+            else:
+                route_rectangle_miss_frames = 0
+            if (
+                len(raw_rectangles or []) > 0
+                and len(candidates) == 0
+            ):
+                route_candidate_miss_frames += 1
+            else:
+                route_candidate_miss_frames = 0
 
             predicted_target = None
             if target is None:
@@ -3938,7 +5294,10 @@ def maixcam2_main():
                         laser_probe_target,
                     )
                     if laser_point is not None:
-                        laser_window_hits += 1
+                        if laser_point.get("held"):
+                            laser_hold_frames += 1
+                        else:
+                            laser_window_hits += 1
                         if previous_laser_point is not None:
                             step = _distance_between(
                                 (
@@ -3997,6 +5356,51 @@ def maixcam2_main():
                 max(0, time.ticks_ms() - image_capture_ms),
             ))
             diagnostics["image_age_ms"] = image_age_ms
+
+            route_laser_hold_frames = (
+                int(laser_point.get("held_frames", 0))
+                if laser_point is not None and laser_point.get("held")
+                else 0
+            )
+            diagnostic_reason = route_diagnostic_reason(
+                len(raw_rectangles or []),
+                len(candidates),
+                route_rectangle_miss_frames,
+                route_candidate_miss_frames,
+            )
+            capture_now_ms = int(time.ticks_ms())
+            if should_capture_route_diagnostic(
+                ROUTE_DIAGNOSTICS_ENABLED,
+                route_capture_armed,
+                diagnostic_reason,
+                capture_now_ms,
+                last_route_capture_ms,
+            ):
+                route_capture_armed = False
+                last_route_capture_ms = capture_now_ms
+                try:
+                    save_route_diagnostic(
+                        bgr,
+                        gray,
+                        raw_rectangles or [],
+                        candidates,
+                        diagnostics,
+                        light_profile,
+                        detection_roi,
+                        tracker,
+                        detection_mode,
+                        frame_count,
+                        laser_point,
+                        live_status,
+                        diagnostic_reason,
+                        route_target_miss_frames,
+                        route_rectangle_miss_frames,
+                        route_candidate_miss_frames,
+                        route_laser_hold_frames,
+                    )
+                except Exception as exc:
+                    print("route diagnostic failed:", exc)
+
             tx_start_ms = time.ticks_ms()
             last_lost_send_ms = send_vision_frame(
                 serial,
@@ -4036,24 +5440,20 @@ def maixcam2_main():
             )
 
             if key_handler.take_snapshot_request():
-                try:
-                    if snapshot_dir is None:
-                        snapshot_dir = os.path.join(
-                            PRODUCTION_SNAPSHOT_ROOT,
-                            "capture_{}".format(time.ticks_ms()),
-                        )
-                        ensure_dir(snapshot_dir)
-                    path = os.path.join(
-                        snapshot_dir,
-                        "{:04d}_mean{}.jpg".format(
-                            snapshot_index, mean_brightness
-                        ),
-                    )
-                    cv2.imwrite(path, bgr)
+                path = save_production_snapshot(bgr)
+                if path is not None:
                     print("snapshot:", path)
-                    snapshot_index += 1
-                except Exception as exc:
-                    print("snapshot failed:", exc)
+                    snapshot_notice_text = "snapshot saved: {}".format(
+                        os.path.basename(path)
+                    )
+                    snapshot_notice_until_ms = (
+                        time.ticks_ms() + SNAPSHOT_NOTICE_MS
+                    )
+                else:
+                    snapshot_notice_text = "snapshot failed"
+                    snapshot_notice_until_ms = (
+                        time.ticks_ms() + SNAPSHOT_NOTICE_MS
+                    )
 
             if disp is not None:
                 display_bgr = bgr.copy()
@@ -4138,6 +5538,20 @@ def maixcam2_main():
                         1,
                         cv2.LINE_AA,
                     )
+                    if (
+                        snapshot_notice_text
+                        and time.ticks_ms() <= snapshot_notice_until_ms
+                    ):
+                        cv2.putText(
+                            display_bgr,
+                            snapshot_notice_text,
+                            (8, 72),
+                            cv2.FONT_HERSHEY_SIMPLEX,
+                            0.50,
+                            (0, 255, 0),
+                            1,
+                            cv2.LINE_AA,
+                        )
 
                 disp.show(
                     image.cv2image(
@@ -4165,6 +5579,7 @@ def maixcam2_main():
                     "frame={} fps={:.1f} state={} cand={} "
                     "detect={:.1f}ms pose={:.1f}ms age={:.1f}ms "
                     "target={} live={} laser={} hit={:.1f}%({}/{}) "
+                    "hold={} "
                     "jump>5={}/{} maxstep={:.1f}px".format(
                         frame_count,
                         fps,
@@ -4193,6 +5608,7 @@ def maixcam2_main():
                         laser_hit_rate,
                         laser_window_hits,
                         laser_window_attempts,
+                        laser_hold_frames,
                         laser_jump_count,
                         laser_step_count,
                         laser_max_step,
@@ -4200,6 +5616,7 @@ def maixcam2_main():
                 )
                 laser_window_attempts = 0
                 laser_window_hits = 0
+                laser_hold_frames = 0
                 laser_step_count = 0
                 laser_jump_count = 0
                 laser_max_step = 0.0
@@ -4231,4 +5648,7 @@ def maixcam2_main():
                 pass
 
 if __name__ == "__main__":
-    maixcam2_main()
+    if _target_calibration_required():
+        target_calibration_main()
+    else:
+        maixcam2_main()

@@ -38,12 +38,17 @@ void debug_uart_init(void) {}
  * 使用单缓冲中断发送；上一帧未发完时直接丢本帧，不能阻塞 1kHz 控制。 */
 void debug_uart10_init(void)
 {
-    /* 精简调参表：原始靶心/激光像素 + 视觉 PID + 云台响应。
-     * 链路计数、启动阶段和复位诊断仍由协议 TEXT 日志按需输出。 */
+    /* 20Hz 调参核心；每 5s 另发一行 H,... 健康摘要。 */
     static const char header[] =
-        "ms,mode,aim,src,age,seq,tu,tv,su,sv,dist,ey,ep,wy,wp,ay,ap,"
-        "iyy,iyp,yr,gyro,ycmd,yiq,ybase,pit,ptgt,pcmd,piq,vfps,flt,geom,"
-        "reproj,refine,tw,th,layer\r\n";
+        "ms,mode,aim,age,seq,tu,tv,su,sv,dist,ey,ep,yaw_pos_rate,"
+        "ab_rate,target_rate,gyro,ycmd,rate_fb_rpm,integral_dps,vfps,"
+        "geom,lost,fault,chassis_valid,phase,speed,gz,geom_ff,lead_ff,"
+        "chassis_age,phi,vx,turn,"
+        "pitch_cmd_rpm,pitch_pid_out_rpm,pitch_p_rpm,pitch_i_rpm,"
+        "pitch_d_rpm,pitch_rate_ff_rpm,pitch_target_rate_dps,"
+        "pitch_vehicle_ff_dps,pitch_gyro_dps,pitch_gyro_damp_rpm,"
+        "pitch_target_motor_deg,pitch_feedback_deg,"
+        "pitch_motor_speed_rpm\r\n";
     HAL_NVIC_SetPriority(USART10_IRQn, 6u, 0u);
     HAL_NVIC_EnableIRQ(USART10_IRQn);
     (void)debug_uart10_send(header);
