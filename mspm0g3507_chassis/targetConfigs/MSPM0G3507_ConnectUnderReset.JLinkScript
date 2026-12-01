@@ -1,0 +1,16 @@
+/*********************************************************************
+* MSPM0G3507 connect-under-reset helper for CCS
+*
+* The application can take over the SWD pins while it is running.
+* Hold reset low while J-Link establishes the debug connection, then
+* release reset after a short delay.
+*********************************************************************/
+
+int InitTarget(void) {
+  Report("MSPM0G3507: connect under reset");
+  JTAG_ResetPin = 0;
+  SYS_Sleep(100);
+  JTAG_ResetPin = 1;
+  SYS_Sleep(50);
+  return 0;
+}

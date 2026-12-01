@@ -22,7 +22,7 @@
 
 #define TRACK_LINE_KP               0.018f
 #define TRACK_LINE_KD               0.004f
-#define TRACK_LINE_KH               0.40f
+#define TRACK_LINE_KH               1.50f
 #define TRACK_LINE_KI               0.010f
 #define TRACK_LINE_I_LIMIT          40.0f
 #define TRACK_YAW_RATE_KG           0.80f
@@ -53,7 +53,7 @@
 #define TRACK_TURN_TIMEOUT_SEC      5.0f
 #define TRACK_PRE_TIMEOUT_SEC       2.0f
 
-#define TRACK_HEADING_TRIM_TAU_SEC  0.8f
+#define TRACK_HEADING_TRIM_TAU_SEC  2.0f
 #define TRACK_HEADING_TRIM_ERROR_MM (1.0f * TRACK_PROBE_SPACING_MM)
 #define TRACK_START_RAMP_SEC        1.20f
 #define TRACK_POST_TURN_RAMP_SEC    0.80f
@@ -62,6 +62,13 @@
 #define TRACK_POST_TURN_KI_SCALE    0.25f
 #define TRACK_POST_TURN_KH_SCALE    0.50f
 #define TRACK_POST_TURN_W_LIMIT     0.80f
+
+/* Reference-style corner look-ahead.  Trigger-to-trigger spacing is measured
+ * once previous corners are available; the first edge is unknown, so it keeps
+ * the reference 0.20 m/s cap. */
+#define TRACK_NOMINAL_EDGE_M        1.000f
+#define TRACK_FIRST_EDGE_MPS        0.200f
+#define TRACK_SLOW_MARGIN_M         0.040f
 
 #define TRACK_LINE_LOST_SPEED_MPS   0.080f
 #define TRACK_LINE_LOST_TIMEOUT_SEC 0.20f
@@ -127,6 +134,11 @@ static float turn_angle_rad;
 static float turn_elapsed_s;
 static float turn_arc_m;
 static uint8_t route_corner_count;
+static float route_distance_m;
+static float last_corner_trigger_m;
+static float corner_edge_sum_m;
+static uint8_t corner_edge_count;
+static uint8_t corner_trigger_valid;
 static float initial_ramp_time_s;
 static uint8_t initial_ramp_done;
 static uint8_t post_turn_ramp_active;
@@ -156,6 +168,50 @@ static float track_clampf(float value, float low, float high)
         return high;
     }
     return value;
+}
+
+static float track_next_edge_m(void)
+{
+    if (corner_edge_count != 0u) {
+        return corner_edge_sum_m / (float)corner_edge_count;
+    }
+    return TRACK_NOMINAL_EDGE_M;
+}
+
+static void track_note_corner_trigger(void)
+{
+    if (corner_trigger_valid != 0u) {
+        float edge_m = route_distance_m - last_corner_trigger_m;
+        if ((edge_m > 0.30f) && (edge_m < 2.00f)) {
+            corner_edge_sum_m += edge_m;
+            corner_edge_count++;
+        }
+    }
+    last_corner_trigger_m = route_distance_m;
+    corner_trigger_valid = 1u;
+}
+
+static float track_pre_corner_speed_limit(void)
+{
+    float expected_m;
+    float traveled_m;
+    float room_m;
+    float hold_m;
+
+    if (corner_trigger_valid == 0u) {
+        return TRACK_FIRST_EDGE_MPS;
+    }
+
+    expected_m = track_next_edge_m();
+    traveled_m = route_distance_m - last_corner_trigger_m;
+    hold_m = TRACK_TURN_MPS * TRACK_TURN_LAG_SEC +
+             TRACK_SLOW_MARGIN_M;
+    room_m = expected_m - traveled_m - hold_m;
+    if (room_m < 0.0f) {
+        room_m = 0.0f;
+    }
+    return sqrtf(TRACK_TURN_MPS * TRACK_TURN_MPS +
+                 2.0f * TRACK_DECEL_MPS2 * room_m);
 }
 
 /* ========================================================================== */
@@ -351,6 +407,7 @@ static float track_update_odometry(float dt)
     float odo_l = Motor_GetDistanceMeters(MOTOR_LEFT);
     float odo_r = Motor_GetDistanceMeters(MOTOR_RIGHT);
     float raw_v;
+    float ds_m;
 
     left_delta_m = odo_l - last_odo_l_m;
     right_delta_m = odo_r - last_odo_r_m;
@@ -359,9 +416,11 @@ static float track_update_odometry(float dt)
 
     raw_v = 0.5f * (left_delta_m + right_delta_m) / dt;
     measured_v_mps += dt / (0.03f + dt) * (raw_v - measured_v_mps);
-    state_distance_m += 0.5f * (left_delta_m + right_delta_m);
+    ds_m = 0.5f * (left_delta_m + right_delta_m);
+    route_distance_m += ds_m;
+    state_distance_m += ds_m;
     if ((state == TRACK_TURN) || (state == TRACK_REACQUIRE)) {
-        turn_arc_m += 0.5f * (left_delta_m + right_delta_m);
+        turn_arc_m += ds_m;
     }
     return raw_v;
 }
@@ -483,8 +542,16 @@ void Track_Update(void)
     }
 
     if (state == TRACK_LINE) {
+        float corner_limit = track_pre_corner_speed_limit();
+        if (corner_limit < target_v) {
+            target_v = corner_limit;
+        }
+    }
+
+    if (state == TRACK_LINE) {
         if ((sensor_frame_new != 0u) && (track_corner(mask, &corner_dir) != 0u)) {
             if (++corner_confirm >= TRACK_CORNER_CONFIRM_FRAMES) {
+                track_note_corner_trigger();
                 track_enter_pre_turn(corner_dir);
             }
         } else if (sensor_frame_new != 0u) {
@@ -747,6 +814,11 @@ void Track_Init(void)
     turn_elapsed_s = 0.0f;
     turn_arc_m = 0.0f;
     route_corner_count = 0u;
+    route_distance_m = 0.0f;
+    last_corner_trigger_m = 0.0f;
+    corner_edge_sum_m = 0.0f;
+    corner_edge_count = 0u;
+    corner_trigger_valid = 0u;
     initial_ramp_time_s = 0.0f;
     initial_ramp_done = 0u;
     post_turn_ramp_active = 0u;

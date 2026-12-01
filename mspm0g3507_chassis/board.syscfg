@@ -1,0 +1,147 @@
+//@cliArgs --device "MSPM0G3507" --package "LQFP-64(PM)" --part "Default"
+
+const GPIO   = scripting.addModule("/ti/driverlib/GPIO", {}, false);
+const PWM    = scripting.addModule("/ti/driverlib/PWM", {}, false);
+const UART   = scripting.addModule("/ti/driverlib/UART", {}, false);
+const SYSCTL = scripting.addModule("/ti/driverlib/SYSCTL");
+const Board  = scripting.addModule("/ti/driverlib/Board", {}, false);
+
+/*
+ * Motor drivers:
+ *   left  AT8236 U26: PA12=IN2 PWM / PA13=IN1 GPIO
+ *   right AT8236 U23: PA14=IN2 PWM / PA15=IN1 GPIO
+ */
+const PWM_LEFT  = PWM.addInstance();
+const PWM_RIGHT = PWM.addInstance();
+const PWM_RIGHT_IN1 = PWM.addInstance();
+
+PWM_LEFT.$name                      = "PWM_LEFT";
+PWM_LEFT.ccIndex                    = [0, 1];
+PWM_LEFT.pwmMode                    = "EDGE_ALIGN_UP";
+PWM_LEFT.timerCount                 = 1600;
+PWM_LEFT.peripheral.ccp0Pin.$assign = "PA12";
+PWM_LEFT.peripheral.ccp1Pin.$assign = "PA13";
+PWM_LEFT.PWM_CHANNEL_0.$name        = "PWM_LEFT_IN2";
+PWM_LEFT.PWM_CHANNEL_1.$name        = "PWM_LEFT_IN1";
+
+PWM_RIGHT.$name                      = "PWM_RIGHT";
+PWM_RIGHT.ccIndex                    = [0];
+PWM_RIGHT.pwmMode                    = "EDGE_ALIGN_UP";
+PWM_RIGHT.timerCount                 = 1600;
+PWM_RIGHT.peripheral.ccp0Pin.$assign = "PA14";
+PWM_RIGHT.PWM_CHANNEL_0.$name        = "PWM_RIGHT_IN2";
+
+/* PA15 cannot share TIMG12 with PA14, but it has an independent TIMA1 CCP0. */
+PWM_RIGHT_IN1.$name                      = "PWM_RIGHT_IN1";
+PWM_RIGHT_IN1.ccIndex                    = [0];
+PWM_RIGHT_IN1.pwmMode                    = "EDGE_ALIGN_UP";
+PWM_RIGHT_IN1.timerCount                 = 1600;
+PWM_RIGHT_IN1.peripheral.ccp0Pin.$assign = "PA15";
+PWM_RIGHT_IN1.PWM_CHANNEL_0.$name        = "PWM_RIGHT_IN1_CH";
+
+/*
+ * H723 chassis link, 115200 8N1.  This is the baud rate used by the
+ * production F103 -> H723 UART7 telemetry link.
+ * IR line sensor, 115200 8N1.
+ */
+const UART_BOARD = UART.addInstance();
+const UART_IR    = UART.addInstance();
+
+UART_BOARD.$name                    = "UART_BOARD";
+UART_BOARD.enableFIFO               = true;
+UART_BOARD.rxFifoThreshold          = "DL_UART_RX_FIFO_LEVEL_ONE_ENTRY";
+UART_BOARD.txFifoThreshold          = "DL_UART_TX_FIFO_LEVEL_3_4_EMPTY";
+/* H723 only receives chassis telemetry; do not enable the unused RX IRQ. */
+UART_BOARD.enabledInterrupts        = [];
+UART_BOARD.targetBaudRate           = 115200;
+UART_BOARD.peripheral.$assign       = "UART0";
+UART_BOARD.peripheral.rxPin.$assign = "PA11";
+UART_BOARD.peripheral.txPin.$assign = "PA10";
+
+UART_IR.$name                    = "UART_IR";
+UART_IR.enableFIFO               = true;
+UART_IR.rxFifoThreshold          = "DL_UART_RX_FIFO_LEVEL_ONE_ENTRY";
+UART_IR.txFifoThreshold          = "DL_UART_TX_FIFO_LEVEL_3_4_EMPTY";
+UART_IR.enabledInterrupts        = ["RX"];
+UART_IR.targetBaudRate           = 115200;
+UART_IR.peripheral.$assign       = "UART3";
+UART_IR.peripheral.rxPin.$assign = "PA25";
+UART_IR.peripheral.txPin.$assign = "PB12";
+
+/*
+ * OLED write-only software SPI: PB9 SCLK, PB8 MOSI.
+ * The fitted six-pin module has no CS pin; PB10 drives OLED RESET and PA7
+ * drives OLED DC. PB10 must remain high after the initialization pulse.
+ * Software SPI deliberately leaves SPI1 free and avoids SysConfig assigning
+ * an otherwise unused POCI pin.
+ */
+const GPIO_OLED       = GPIO.addInstance();
+const GPIO_IMU        = GPIO.addInstance();
+const GPIO_ENCODERS   = GPIO.addInstance();
+const GPIO_BOARD_IN   = GPIO.addInstance();
+
+GPIO_OLED.$name                    = "GPIO_OLED";
+GPIO_OLED.associatedPins.create(4);
+GPIO_OLED.associatedPins[0].$name  = "OLED_CS";
+GPIO_OLED.associatedPins[0].initialValue = "SET";
+GPIO_OLED.associatedPins[0].pin.$assign   = "PB10";
+GPIO_OLED.associatedPins[1].$name  = "OLED_DC";
+GPIO_OLED.associatedPins[1].pin.$assign   = "PA7";
+GPIO_OLED.associatedPins[2].$name  = "OLED_SCLK";
+GPIO_OLED.associatedPins[2].pin.$assign   = "PB9";
+GPIO_OLED.associatedPins[3].$name  = "OLED_MOSI";
+GPIO_OLED.associatedPins[3].pin.$assign   = "PB8";
+
+/* PB6/PB7 are not a hardware-I2C pin pair on this package. */
+GPIO_IMU.$name                         = "GPIO_IMU";
+GPIO_IMU.associatedPins.create(2);
+GPIO_IMU.associatedPins[0].$name       = "IMU_SCL";
+GPIO_IMU.associatedPins[0].direction   = "INPUT";
+GPIO_IMU.associatedPins[0].internalResistor = "PULL_UP";
+GPIO_IMU.associatedPins[0].pin.$assign = "PB6";
+GPIO_IMU.associatedPins[1].$name       = "IMU_SDA";
+GPIO_IMU.associatedPins[1].direction   = "INPUT";
+GPIO_IMU.associatedPins[1].internalResistor = "PULL_UP";
+GPIO_IMU.associatedPins[1].pin.$assign = "PB7";
+
+GPIO_ENCODERS.$name                         = "GPIO_ENCODERS";
+GPIO_ENCODERS.associatedPins.create(4);
+GPIO_ENCODERS.associatedPins[0].$name       = "ENC_LEFT_A";
+GPIO_ENCODERS.associatedPins[0].direction   = "INPUT";
+GPIO_ENCODERS.associatedPins[0].internalResistor = "PULL_UP";
+GPIO_ENCODERS.associatedPins[0].interruptEn = true;
+GPIO_ENCODERS.associatedPins[0].polarity    = "RISE_FALL";
+GPIO_ENCODERS.associatedPins[0].pin.$assign = "PB0";
+GPIO_ENCODERS.associatedPins[1].$name       = "ENC_LEFT_B";
+GPIO_ENCODERS.associatedPins[1].direction   = "INPUT";
+GPIO_ENCODERS.associatedPins[1].internalResistor = "PULL_UP";
+GPIO_ENCODERS.associatedPins[1].interruptEn = true;
+GPIO_ENCODERS.associatedPins[1].polarity    = "RISE_FALL";
+GPIO_ENCODERS.associatedPins[1].pin.$assign = "PB1";
+GPIO_ENCODERS.associatedPins[2].$name       = "ENC_RIGHT_A";
+GPIO_ENCODERS.associatedPins[2].direction   = "INPUT";
+GPIO_ENCODERS.associatedPins[2].internalResistor = "PULL_UP";
+GPIO_ENCODERS.associatedPins[2].interruptEn = true;
+GPIO_ENCODERS.associatedPins[2].polarity    = "RISE_FALL";
+GPIO_ENCODERS.associatedPins[2].pin.$assign = "PB2";
+GPIO_ENCODERS.associatedPins[3].$name       = "ENC_RIGHT_B";
+GPIO_ENCODERS.associatedPins[3].direction   = "INPUT";
+GPIO_ENCODERS.associatedPins[3].internalResistor = "PULL_UP";
+GPIO_ENCODERS.associatedPins[3].interruptEn = true;
+GPIO_ENCODERS.associatedPins[3].polarity    = "RISE_FALL";
+GPIO_ENCODERS.associatedPins[3].pin.$assign = "PB3";
+
+GPIO_BOARD_IN.$name                         = "GPIO_BOARD_IN";
+GPIO_BOARD_IN.associatedPins.create(2);
+GPIO_BOARD_IN.associatedPins[0].$name       = "MOTOR_ENABLE";
+GPIO_BOARD_IN.associatedPins[0].direction   = "INPUT";
+GPIO_BOARD_IN.associatedPins[0].internalResistor = "PULL_UP";
+GPIO_BOARD_IN.associatedPins[0].pin.$assign = "PA16";
+GPIO_BOARD_IN.associatedPins[1].$name       = "IMU_INT";
+GPIO_BOARD_IN.associatedPins[1].direction   = "INPUT";
+GPIO_BOARD_IN.associatedPins[1].internalResistor = "NONE";
+GPIO_BOARD_IN.associatedPins[1].pin.$assign = "PA17";
+
+Board.configureUnused = false;
+SYSCTL.forceDefaultClkConfig = true;
+SYSCTL.clockTreeEn = true;

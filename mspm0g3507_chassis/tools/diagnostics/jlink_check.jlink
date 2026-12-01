@@ -1,0 +1,6 @@
+si SWD
+speed 100
+device MSPM0G3507
+connect
+regs
+q

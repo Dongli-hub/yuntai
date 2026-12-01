@@ -1202,8 +1202,9 @@ static uint8_t enc_fresh(const EncFb_t *e, uint32_t now, uint32_t timeout_ms)
 #define VIS_JUMP_RETURN_PITCH_DEG  0.5f
 
 #define VIS_ANGLE_HISTORY_LEN       128u
-#define VIS_TRACK_ALPHA              0.50f
-#define VIS_TRACK_BETA               0.17f
+#define VIS_TRACK_ALPHA              0.60f
+#define VIS_TRACK_BETA               0.26f
+#define VIS_TRACK_REF_MS             44u
 #define VIS_TRACK_RATE_CLIP_DEG      0.40f
 #define VIS_TRACK_MAX_RATE_DPS      90.0f
 #define VIS_TRACK_COAST_MS          450u
@@ -1733,6 +1734,8 @@ static uint8_t vis_track_update(VisAlphaBeta_t *tracker, float measured,
 {
     int32_t gap = (int32_t)(capture_ms - tracker->ms);
     float dt;
+    float alpha;
+    float beta;
     float predicted;
     float residual;
     float rate_residual;
@@ -1751,6 +1754,15 @@ static uint8_t vis_track_update(VisAlphaBeta_t *tracker, float measured,
         return 0u;
     }
     dt = (float)gap * 0.001f;
+    alpha = VIS_TRACK_ALPHA;
+    beta = VIS_TRACK_BETA;
+    if ((gap > 0) && (gap < (int32_t)VIS_TRACK_REF_MS))
+    {
+        const float ratio =
+            (float)gap / (float)VIS_TRACK_REF_MS;
+        alpha = 1.0f - powf(1.0f - alpha, ratio);
+        beta *= ratio * ratio;
+    }
     predicted = tracker->value + tracker->rate * dt +
                 (vehicle_input_at - tracker->u_ref);
     residual = measured - predicted;
@@ -1768,14 +1780,14 @@ static uint8_t vis_track_update(VisAlphaBeta_t *tracker, float measured,
         return 1u;
     }
     tracker->value = tracker->wrap360 ?
-        vis_wrap_deg(predicted + VIS_TRACK_ALPHA * residual) :
-        predicted + VIS_TRACK_ALPHA * residual;
+        vis_wrap_deg(predicted + alpha * residual) :
+        predicted + alpha * residual;
     if (dt > 0.0f)
     {
         rate_residual = clampf(residual,
                                -VIS_TRACK_RATE_CLIP_DEG,
                                VIS_TRACK_RATE_CLIP_DEG);
-        tracker->rate += VIS_TRACK_BETA * rate_residual / dt;
+        tracker->rate += beta * rate_residual / dt;
         tracker->rate = clampf(tracker->rate,
                                -VIS_TRACK_MAX_RATE_DPS,
                                VIS_TRACK_MAX_RATE_DPS);

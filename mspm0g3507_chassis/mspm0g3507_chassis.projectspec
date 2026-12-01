@@ -1,0 +1,73 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<projectSpec>
+    <applicability>
+        <when>
+            <context deviceFamily="ARM" deviceId="MSPM0G3507"/>
+        </when>
+    </applicability>
+    <project
+        name="mspm0g3507_chassis"
+        configurations="Debug"
+        toolChain="TICLANG"
+        connection="TIXDS110_Connection.xml"
+        device="MSPM0G3507"
+        ignoreDefaultDeviceSettings="true"
+        ignoreDefaultCCSSettings="true"
+        products="MSPM0-SDK;sysconfig"
+        compilerBuildOptions="
+            -I${PROJECT_ROOT}
+            -I${PROJECT_ROOT}/include
+            -I${PROJECT_ROOT}/generated
+            -D__MSPM0G3507__
+            -O2
+            -gdwarf-3
+            -I${COM_TI_MSPM0_SDK_INSTALL_DIR}/source/third_party/CMSIS/Core/Include
+            -I${COM_TI_MSPM0_SDK_INSTALL_DIR}/source
+            -mcpu=cortex-m0plus
+            -march=thumbv6m
+            -mfloat-abi=soft
+            -mthumb
+            -Wall
+        "
+        linkerBuildOptions="
+            -l${COM_TI_MSPM0_SDK_INSTALL_DIR}/source/ti/driverlib/lib/ticlang/m0p/mspm0g1x0x_g3x0x/driverlib.a
+            -L${COM_TI_MSPM0_SDK_INSTALL_DIR}/source
+            -L${PROJECT_ROOT}
+            -L${PROJECT_ROOT}/ticlang
+            -Wl,--rom_model
+            -Wl,--warn_sections
+            -L${CG_TOOL_ROOT}/lib
+            -llibc.a
+        "
+        sourceLookupPath="${COM_TI_MSPM0_SDK_INSTALL_DIR}/source/ti/driverlib"
+        description="MSPM0G3507 chassis controller for the aiming cart">
+        <configuration
+            name="Debug"
+            enableHexTool="true"
+            enableObjcopyTool="true"/>
+        <property name="buildProfile" value="release"/>
+        <property name="isHybrid" value="true"/>
+        <file path="board.syscfg" openOnCreation="false" excludeFromBuild="true" action="link"/>
+        <file path="generated/ti_msp_dl_config.c" openOnCreation="false" excludeFromBuild="false" action="link"/>
+        <file path="generated/ti_msp_dl_config.h" openOnCreation="false" excludeFromBuild="true" action="link"/>
+        <file path="src/main.c" openOnCreation="true" excludeFromBuild="false" action="link"/>
+        <file path="src/board.c" openOnCreation="false" excludeFromBuild="false" action="link"/>
+        <file path="src/motor.c" openOnCreation="false" excludeFromBuild="false" action="link"/>
+        <file path="src/line_sensor.c" openOnCreation="false" excludeFromBuild="false" action="link"/>
+        <file path="src/imu.c" openOnCreation="false" excludeFromBuild="false" action="link"/>
+        <file path="src/link.c" openOnCreation="false" excludeFromBuild="false" action="link"/>
+        <file path="src/oled.c" openOnCreation="false" excludeFromBuild="false" action="link"/>
+        <file path="src/track.c" openOnCreation="false" excludeFromBuild="false" action="link"/>
+        <file path="include/main.h" openOnCreation="false" excludeFromBuild="true" action="link"/>
+        <file path="include/board.h" openOnCreation="false" excludeFromBuild="true" action="link"/>
+        <file path="include/motor.h" openOnCreation="false" excludeFromBuild="true" action="link"/>
+        <file path="include/line_sensor.h" openOnCreation="false" excludeFromBuild="true" action="link"/>
+        <file path="include/imu.h" openOnCreation="false" excludeFromBuild="true" action="link"/>
+        <file path="include/link.h" openOnCreation="false" excludeFromBuild="true" action="link"/>
+        <file path="include/oled.h" openOnCreation="false" excludeFromBuild="true" action="link"/>
+        <file path="include/track.h" openOnCreation="false" excludeFromBuild="true" action="link"/>
+        <file path="ticlang/startup_mspm0g350x_ticlang.c" openOnCreation="false" excludeFromBuild="false" action="link"/>
+        <file path="ticlang/mspm0g3507.cmd" openOnCreation="false" excludeFromBuild="true" action="link"/>
+        <file path="README.md" openOnCreation="false" excludeFromBuild="true" action="link"/>
+    </project>
+</projectSpec>

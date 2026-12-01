@@ -1,0 +1,9 @@
+/build/
+/.ccs-probe/
+/.ccs-temp/
+/.settings/
+/.theia/
+/Debug/
+/tools/diagnostics/build/
+/tools/jlink924/
+/*.bak-*
